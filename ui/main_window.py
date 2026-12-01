@@ -3028,6 +3028,9 @@ class MainWindow(QMainWindow):
                 self._ow_audio_output.setVolume(1.0)
                 self._ow_player = QMediaPlayer(self)
                 self._ow_player.setAudioOutput(self._ow_audio_output)
+                self._ow_player.errorOccurred.connect(self._on_ow_player_error)
+            if hasattr(self._ow_player, "isAvailable") and not self._ow_player.isAvailable():
+                raise RuntimeError("Thiếu plugin Qt6 Multimedia (multimedia backend) trong bản đóng gói.")
 
             self._ow_player.stop()
             self._ow_player.setSource(QUrl.fromLocalFile(self._ow_temp_wav))
@@ -3043,6 +3046,11 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._stop_one_word_preview()
             QMessageBox.warning(self, "Nghe thử 60s", f"Lỗi chuẩn bị nghe thử: {exc}")
+
+    def _on_ow_player_error(self, error, error_string: str = ""):
+        if getattr(self, "_ow_playing", False):
+            self._stop_one_word_preview()
+            QMessageBox.warning(self, "Nghe thử 60s", f"Lỗi phát âm thanh: {error_string or error}")
 
     def _lookup_ow_word(self, pos_ms: int) -> str:
         if not self._ow_cues:
