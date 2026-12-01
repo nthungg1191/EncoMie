@@ -4,13 +4,176 @@ Widget for configuring a single video layer (1 of 5) in the Edit Video tab.
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QPushButton,
-    QFrame, QLineEdit, QScrollArea, QSizePolicy, QLayout
+    QFrame, QLineEdit, QScrollArea, QSizePolicy, QLayout, QSlider, QAbstractSpinBox
 )
-from PyQt6.QtCore import pyqtSignal, Qt
+from PyQt6.QtCore import pyqtSignal, Qt, QTimer
 
 from core.video_processor import ImageLayerConfig
 from ui.collapsible_section import CollapsibleSection
 from ui.flow_layout import FlowWidget, StackedField
+
+
+class _NoWheelSlider(QSlider):
+    """Horizontal slider that ignores wheel events (prevents accidental scrubbing
+    while scrolling the layer panel) and resets to default on double-click."""
+
+    resetRequested = pyqtSignal()
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+    def mouseDoubleClickEvent(self, event):
+        self.resetRequested.emit()
+        event.accept()
+
+
+class SliderSpinBox(QWidget):
+    """Compact horizontal slider paired with an editable numeric spinbox.
+
+    Exposes a QDoubleSpinBox-compatible API (`value`, `setValue`, `setRange`,
+    `setSingleStep`, `setDecimals`, `valueChanged`) so callers and workspace
+    persistence need zero changes. Emits `valueChanged` throttled (~35 ms)
+    during continuous drags and immediately on release or typed edits.
+    """
+
+    valueChanged = pyqtSignal(float)
+
+    def __init__(
+        self,
+        label: str,
+        minimum: float = 0.0,
+        maximum: float = 1.0,
+        step: float = 0.01,
+        default: float = 0.0,
+        decimals: int = 2,
+        tooltip: str = "",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._min = float(minimum)
+        self._max = float(maximum)
+        self._step = max(1e-4, float(step))
+        self._default = float(default)
+        self._syncing = False
+
+        self._throttle = QTimer(self)
+        self._throttle.setSingleShot(True)
+        self._throttle.setInterval(35)
+        self._throttle.timeout.connect(self._emit_value)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 1, 0, 1)
+        lay.setSpacing(8)
+
+        self._label = QLabel(label)
+        self._label.setFixedWidth(64)
+        self._label.setStyleSheet("font-size: 11px; color: #9499a6; border: none; background: transparent;")
+        lay.addWidget(self._label)
+
+        self._slider = _NoWheelSlider(Qt.Orientation.Horizontal)
+        self._slider.setMinimum(0)
+        self._slider.setMaximum(max(1, int(round((self._max - self._min) / self._step))))
+        self._slider.setSingleStep(1)
+        self._slider.setPageStep(max(1, self._slider.maximum() // 10))
+        self._slider.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._slider.valueChanged.connect(self._on_slider_changed)
+        self._slider.sliderReleased.connect(self._on_slider_released)
+        self._slider.resetRequested.connect(self._reset_to_default)
+        lay.addWidget(self._slider, 1)
+
+        self._spin = QDoubleSpinBox()
+        self._spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self._spin.setProperty("compactSlider", True)
+        self._spin.setDecimals(decimals)
+        self._spin.setRange(self._min, self._max)
+        self._spin.setSingleStep(self._step)
+        self._spin.setFixedWidth(64)
+        self._spin.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self._spin.valueChanged.connect(self._on_spin_changed)
+        lay.addWidget(self._spin)
+
+        if tooltip:
+            self.setToolTip(tooltip)
+
+        self.setValue(self._default)
+
+    def _val_to_tick(self, val: float) -> int:
+        clamped = max(self._min, min(self._max, float(val)))
+        return int(round((clamped - self._min) / self._step))
+
+    def _tick_to_val(self, tick: int) -> float:
+        return round(self._min + tick * self._step, self._spin.decimals())
+
+    def _emit_value(self):
+        self.valueChanged.emit(self._spin.value())
+
+    def _on_slider_changed(self, tick: int):
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            self._spin.setValue(self._tick_to_val(tick))
+        finally:
+            self._syncing = False
+        if not self._throttle.isActive():
+            self._throttle.start()
+
+    def _on_slider_released(self):
+        if self._throttle.isActive():
+            self._throttle.stop()
+        self._emit_value()
+
+    def _on_spin_changed(self, val: float):
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            self._slider.setValue(self._val_to_tick(val))
+        finally:
+            self._syncing = False
+        if self._throttle.isActive():
+            self._throttle.stop()
+        self._emit_value()
+
+    def _reset_to_default(self):
+        self.setValue(self._default)
+
+    def value(self) -> float:
+        return self._spin.value()
+
+    def setValue(self, val: float):
+        clamped = max(self._min, min(self._max, float(val)))
+        changed = abs(clamped - self._spin.value()) > 1e-6
+        self._syncing = True
+        try:
+            self._spin.setValue(clamped)
+            self._slider.setValue(self._val_to_tick(clamped))
+        finally:
+            self._syncing = False
+        if changed:
+            if self._throttle.isActive():
+                self._throttle.stop()
+            self._emit_value()
+
+    def setRange(self, minimum: float, maximum: float):
+        self._min = float(minimum)
+        self._max = float(maximum)
+        self._spin.setRange(self._min, self._max)
+        self._slider.setMaximum(max(1, int(round((self._max - self._min) / self._step))))
+
+    def setSingleStep(self, step: float):
+        self._step = max(1e-4, float(step))
+        self._spin.setSingleStep(self._step)
+        self._slider.setMaximum(max(1, int(round((self._max - self._min) / self._step))))
+
+    def setDecimals(self, decimals: int):
+        self._spin.setDecimals(decimals)
+
+    def setToolTip(self, tip: str):
+        super().setToolTip(tip)
+        self._label.setToolTip(tip)
+        self._slider.setToolTip(tip)
+        self._spin.setToolTip(tip)
 
 class VideoLayerConfigWidget(QWidget):
     MAX_HEIGHT = 380  # Fixed max height with scrollbar
@@ -210,12 +373,15 @@ class VideoLayerConfigWidget(QWidget):
         self.sec_crop = CollapsibleSection("Cắt cúp (Crop)")
         crop_flow = FlowWidget(max_columns=2)
 
-        self.btn_crop_mode = QPushButton("✂  Bật Crop Mode")
+        from ui.icons import get_icon
+        self.btn_crop_mode = QPushButton("Bật Crop Mode")
+        self.btn_crop_mode.setIcon(get_icon("crop", color="#e5993e", active_color="#111214", size=14))
         self.btn_crop_mode.setCheckable(True)
         self.btn_crop_mode.setStyleSheet(
-            "QPushButton { background: #fef3c7; color: #d97706; border: 1px solid #f59e0b; "
-            "padding: 4px; border-radius: 4px; font-size: 11px; font-weight: bold; }"
-            "QPushButton:checked { background: #f59e0b; color: #ffffff; }"
+            "QPushButton { background: rgba(229, 153, 62, 0.12); color: #e5993e; border: 1px solid rgba(229, 153, 62, 0.45); "
+            "padding: 4px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(229, 153, 62, 0.22); }"
+            "QPushButton:checked { background: #e5993e; color: #111214; border-color: #e5993e; font-weight: 700; }"
         )
         self.btn_crop_mode.toggled.connect(self._on_crop_mode_toggled)
         self.sec_crop.body_layout.addWidget(self.btn_crop_mode)
@@ -254,44 +420,60 @@ class VideoLayerConfigWidget(QWidget):
         self.chk_chroma_enabled.stateChanged.connect(self._on_chroma_enabled_changed)
         self.sec_chroma.body_layout.addWidget(self.chk_chroma_enabled)
 
-        self.chroma_params_frame = FlowWidget(max_columns=2)
-        self.spn_chroma_sim = QDoubleSpinBox()
-        self.spn_chroma_sim.setRange(0.01, 1.00)
-        self.spn_chroma_sim.setSingleStep(0.01)
-        self.spn_chroma_sim.setValue(0.38)
-        self.spn_chroma_sim.valueChanged.connect(self._on_changed)
-        self.spn_chroma_blend = QDoubleSpinBox()
-        self.spn_chroma_blend.setRange(0.00, 1.00)
-        self.spn_chroma_blend.setSingleStep(0.01)
-        self.spn_chroma_blend.setValue(0.08)
-        self.spn_chroma_blend.valueChanged.connect(self._on_changed)
+        self.chroma_params_frame = QWidget()
+        chroma_lay = QVBoxLayout(self.chroma_params_frame)
+        chroma_lay.setContentsMargins(0, 2, 0, 2)
+        chroma_lay.setSpacing(6)
+
+        # Color picker + eyedropper on a single compact row
+        color_row = QHBoxLayout()
+        color_row.setContentsMargins(0, 0, 0, 0)
+        color_row.setSpacing(8)
+        lbl_chroma_color = QLabel("Màu khử:")
+        lbl_chroma_color.setFixedWidth(64)
+        lbl_chroma_color.setStyleSheet("font-size: 11px; color: #9499a6; border: none; background: transparent;")
+        color_row.addWidget(lbl_chroma_color)
+
         self.btn_chroma_color = QPushButton()
-        self.btn_chroma_color.setStyleSheet(f"background-color: {self.chroma_key_color}; border: 1px solid #cccccc; border-radius: 4px;")
+        self.btn_chroma_color.setFixedSize(44, 22)
+        self.btn_chroma_color.setStyleSheet(f"background-color: {self.chroma_key_color}; border: 1px solid #31343d; border-radius: 4px;")
         self.btn_chroma_color.clicked.connect(self._on_color_picker_clicked)
+        color_row.addWidget(self.btn_chroma_color)
 
         self.btn_eyedropper = QPushButton("Hút màu từ ảnh")
+        self.btn_eyedropper.setIcon(get_icon("eyedropper", size=13))
         self.btn_eyedropper.setToolTip("Hút màu từ ảnh (Eyedropper)")
         self.btn_eyedropper.setStyleSheet("font-size: 11px;")
         self.btn_eyedropper.clicked.connect(self._on_eyedropper_clicked)
-        self.spn_chroma_spill = QDoubleSpinBox()
-        self.spn_chroma_spill.setRange(0.00, 1.00)
-        self.spn_chroma_spill.setSingleStep(0.05)
-        self.spn_chroma_spill.setValue(0.00)
+        color_row.addWidget(self.btn_eyedropper, 1)
+        chroma_lay.addLayout(color_row)
+
+        self.spn_chroma_sim = SliderSpinBox(
+            "Độ nhạy:", minimum=0.01, maximum=1.00, step=0.01, default=0.38,
+            tooltip="Phạm vi màu tương đồng bị xóa (double-click thanh trượt để reset)",
+        )
+        self.spn_chroma_sim.valueChanged.connect(self._on_changed)
+        self.spn_chroma_blend = SliderSpinBox(
+            "Độ mềm:", minimum=0.00, maximum=1.00, step=0.01, default=0.08,
+            tooltip="Độ chuyển mượt biên màu (double-click thanh trượt để reset)",
+        )
+        self.spn_chroma_blend.valueChanged.connect(self._on_changed)
+        self.spn_chroma_spill = SliderSpinBox(
+            "Tràn màu:", minimum=0.00, maximum=1.00, step=0.01, default=0.00,
+            tooltip="Khử ám xanh/xanh dương trên viền chủ thể (double-click để reset)",
+        )
         self.spn_chroma_spill.valueChanged.connect(self._on_changed)
-        self.chroma_params_frame.add_field("Độ nhạy:", self.spn_chroma_sim)
-        self.chroma_params_frame.add_field("Độ mềm:", self.spn_chroma_blend)
-        self.chroma_params_frame.add_field("Màu khử:", self.btn_chroma_color)
-        self.chroma_params_frame.add_field("Tràn màu:", self.spn_chroma_spill)
-        self.sec_chroma.body_layout.addWidget(self.btn_eyedropper)
+        chroma_lay.addWidget(self.spn_chroma_sim)
+        chroma_lay.addWidget(self.spn_chroma_blend)
+        chroma_lay.addWidget(self.spn_chroma_spill)
 
         self.sec_chroma.body_layout.addWidget(self.chroma_params_frame)
         self.chroma_params_frame.setVisible(False)
         content_lay.addWidget(self.sec_chroma)
 
         # Section 5: Luma Key (remove background by brightness, not colour) -
-        # the Premiere-style companion to Chroma Key above; only plain numeric
-        # controls since there's no colour to pick. Mutually exclusive with
-        # Chroma Key (see the toggle handlers). Collapsed by default.
+        # the Premiere-style companion to Chroma Key above; mutually exclusive
+        # with Chroma Key (see the toggle handlers). Collapsed by default.
         self.sec_luma = CollapsibleSection("Luma Key")
 
         self.chk_luma_enabled = QCheckBox("Kích hoạt Luma Key")
@@ -299,39 +481,40 @@ class VideoLayerConfigWidget(QWidget):
         self.chk_luma_enabled.stateChanged.connect(self._on_luma_enabled_changed)
         self.sec_luma.body_layout.addWidget(self.chk_luma_enabled)
 
-        self.luma_params_frame = FlowWidget()
+        self.luma_params_frame = QWidget()
+        luma_lay = QVBoxLayout(self.luma_params_frame)
+        luma_lay.setContentsMargins(0, 2, 0, 2)
+        luma_lay.setSpacing(6)
 
         # Threshold: where on the black<->white range keying happens. Low =
         # remove dark/black backgrounds (most common), high = remove white.
         # Tolerance: width of the band around threshold that's keyed out.
         # Softness: width of the soft alpha ramp beyond that band's edge.
-        self.spn_luma_threshold = QDoubleSpinBox()
-        self.spn_luma_threshold.setRange(0.00, 1.00)
-        self.spn_luma_threshold.setSingleStep(0.01)
-        self.spn_luma_threshold.setValue(0.10)
-        self.spn_luma_threshold.setToolTip("0 = xóa nền tối/đen  ·  1 = xóa nền sáng/trắng")
+        self.spn_luma_threshold = SliderSpinBox(
+            "Ngưỡng:", minimum=0.00, maximum=1.00, step=0.01, default=0.10,
+            tooltip="0 = xóa nền tối/đen  ·  1 = xóa nền sáng/trắng (double-click để reset)",
+        )
         self.spn_luma_threshold.valueChanged.connect(self._on_changed)
-        self.spn_luma_tolerance = QDoubleSpinBox()
-        self.spn_luma_tolerance.setRange(0.00, 1.00)
-        self.spn_luma_tolerance.setSingleStep(0.01)
-        self.spn_luma_tolerance.setValue(0.05)
-        self.spn_luma_tolerance.setToolTip("Vùng độ sáng quanh Ngưỡng cũng bị xóa")
+        self.spn_luma_tolerance = SliderSpinBox(
+            "Dung sai:", minimum=0.00, maximum=1.00, step=0.01, default=0.05,
+            tooltip="Vùng độ sáng quanh Ngưỡng cũng bị xóa (double-click để reset)",
+        )
         self.spn_luma_tolerance.valueChanged.connect(self._on_changed)
-        self.spn_luma_softness = QDoubleSpinBox()
-        self.spn_luma_softness.setRange(0.00, 1.00)
-        self.spn_luma_softness.setSingleStep(0.01)
-        self.spn_luma_softness.setValue(0.05)
+        self.spn_luma_softness = SliderSpinBox(
+            "Mềm viền:", minimum=0.00, maximum=1.00, step=0.01, default=0.05,
+            tooltip="Độ chuyển mượt alpha ở viền vùng xóa (double-click để reset)",
+        )
         self.spn_luma_softness.valueChanged.connect(self._on_changed)
-        self.luma_params_frame.add_field("Ngưỡng:", self.spn_luma_threshold)
-        self.luma_params_frame.add_field("Dung sai:", self.spn_luma_tolerance)
-        self.luma_params_frame.add_field("Mềm viền:", self.spn_luma_softness)
+        luma_lay.addWidget(self.spn_luma_threshold)
+        luma_lay.addWidget(self.spn_luma_tolerance)
+        luma_lay.addWidget(self.spn_luma_softness)
 
         self.sec_luma.body_layout.addWidget(self.luma_params_frame)
         self.luma_params_frame.setVisible(False)
         content_lay.addWidget(self.sec_luma)
 
         # Section 6: Curves (Pro) - collapsed by default.
-        self.sec_curves = CollapsibleSection("🎨  Curves")
+        self.sec_curves = CollapsibleSection("Curves")
         from ui.color_grade_panel import ColorGradePanel
         self.color_panel = ColorGradePanel()
         self.color_panel.changed.connect(self._on_changed)
@@ -343,7 +526,7 @@ class VideoLayerConfigWidget(QWidget):
 
         # Numeric controls must retain enough room for four digits and arrows.
         for _sb in content.findChildren((QSpinBox, QDoubleSpinBox)):
-            if isinstance(_sb.parentWidget(), StackedField):
+            if isinstance(_sb.parentWidget(), (StackedField, SliderSpinBox)):
                 continue
             _sb.setMinimumWidth(84)
             _sb.setMaximumWidth(110)
@@ -358,13 +541,13 @@ class VideoLayerConfigWidget(QWidget):
             "Ngưỡng:", "Dung sai:", "Độ mềm viền:",
         }
         for _label in content.findChildren(QLabel):
-            if _label.text() in form_labels and not isinstance(_label.parentWidget(), StackedField):
+            if _label.text() in form_labels and not isinstance(_label.parentWidget(), (StackedField, SliderSpinBox)):
                 _label.setMinimumWidth(max(56, _label.sizeHint().width() + 4))
                 _label.setAlignment(
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
                 )
                 _label.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-                _label.setStyleSheet("font-size: 11px; color: #636366; border: none;")
+                _label.setStyleSheet("font-size: 11px; color: #9499a6; border: none; background: transparent;")
 
         # Set scroll area widget
         scroll.setWidget(content)
@@ -399,9 +582,9 @@ class VideoLayerConfigWidget(QWidget):
 
     def _on_crop_mode_toggled(self, checked: bool):
         if checked:
-            self.btn_crop_mode.setText("✓  Đang Crop (Tắt)")
+            self.btn_crop_mode.setText("Đang Crop (Tắt)")
         else:
-            self.btn_crop_mode.setText("✂  Bật Crop Mode")
+            self.btn_crop_mode.setText("Bật Crop Mode")
         self.cropModeToggled.emit(checked)
         self._refresh_section_badges()
 
@@ -411,7 +594,7 @@ class VideoLayerConfigWidget(QWidget):
         checked = bool(checked)
         self.btn_crop_mode.blockSignals(True)
         self.btn_crop_mode.setChecked(checked)
-        self.btn_crop_mode.setText("✓  Đang Crop (Tắt)" if checked else "✂  Bật Crop Mode")
+        self.btn_crop_mode.setText("Đang Crop (Tắt)" if checked else "Bật Crop Mode")
         self.btn_crop_mode.blockSignals(False)
 
     def _on_chroma_enabled_changed(self, state: int):

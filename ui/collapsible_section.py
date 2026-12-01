@@ -8,11 +8,13 @@ badge + subtitle so a layer's state reads without opening every section.
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSizePolicy
 from PyQt6.QtCore import Qt
 
+from ui.theme import C_ACCENT, C_BG, C_BORDER, C_HOVER, C_RAISED_BG, C_SUCCESS, C_TEXT, C_TEXT_MUTED, C_WARNING
+
 _BADGE_STYLES = {
-    "on":   ("#e9f8ee", "#16a34a"),
-    "off":  ("#f5f5f7", "#9a98a6"),
-    "pro":  ("#f1edff", "#7c5cff"),
-    "warn": ("#fdf1e0", "#d97706"),
+    "on":   ("rgba(78, 168, 122, 0.16)", C_SUCCESS),
+    "off":  (C_RAISED_BG, C_TEXT_MUTED),
+    "pro":  ("rgba(229, 153, 62, 0.16)", C_ACCENT),
+    "warn": ("rgba(212, 155, 56, 0.16)", C_WARNING),
 }
 
 
@@ -21,7 +23,7 @@ class CollapsibleSection(QWidget):
         super().__init__(parent)
         self._open = open_
         self.setStyleSheet(
-            "CollapsibleSection { border: 1px solid #e4e4ea; border-radius: 8px; background: #ffffff; }"
+            f"CollapsibleSection {{ border: 1px solid {C_BORDER}; border-radius: 5px; background: {C_BG}; }}"
         )
 
         outer = QVBoxLayout(self)
@@ -31,8 +33,8 @@ class CollapsibleSection(QWidget):
         self._header = QWidget(self)
         self._header.setCursor(Qt.CursorShape.PointingHandCursor)
         self._header.setStyleSheet(
-            "QWidget { background: transparent; border: none; } "
-            "QWidget:hover { background: #fafafa; }"
+            f"QWidget {{ background: transparent; border: none; }} "
+            f"QWidget:hover {{ background: {C_HOVER}; }}"
         )
         hl = QHBoxLayout(self._header)
         hl.setContentsMargins(9, 7, 9, 7)
@@ -41,19 +43,19 @@ class CollapsibleSection(QWidget):
         self._chevron = QLabel("▸")
         self._chevron.setToolTip("Mở hoặc thu gọn")
         self._chevron.setFixedWidth(11)
-        self._chevron.setStyleSheet("font-size: 10px; color: #9a98a6; border: none;")
+        self._chevron.setStyleSheet(f"font-size: 10px; color: {C_TEXT_MUTED}; border: none; background: transparent;")
         hl.addWidget(self._chevron)
 
         self._title_lbl = QLabel(title)
         self._title_lbl.setToolTip(title)
         self._title_lbl.setMinimumWidth(0)
         self._title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self._title_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #1c1c1e; border: none;")
+        self._title_lbl.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {C_TEXT}; border: none; background: transparent;")
         hl.addWidget(self._title_lbl, 1)
 
         self._sub_lbl = QLabel("")
         self._sub_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self._sub_lbl.setStyleSheet("font-size: 9.5px; color: #9a98a6; border: none;")
+        self._sub_lbl.setStyleSheet(f"font-size: 9.5px; color: {C_TEXT_MUTED}; border: none; background: transparent;")
         hl.addWidget(self._sub_lbl)
 
         self._badge_lbl = QLabel("")

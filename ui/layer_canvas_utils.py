@@ -38,11 +38,14 @@ def apply_luma_key(img: QImage, threshold: float, tolerance: float, softness: fl
     if img.isNull():
         return img
 
-    scaled_img = img.scaled(
-        QSize(400, 400),
-        Qt.AspectRatioMode.KeepAspectRatio,
-        Qt.TransformationMode.FastTransformation,
-    )
+    if img.width() > 400 or img.height() > 400:
+        scaled_img = img.scaled(
+            QSize(400, 400),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.FastTransformation,
+        )
+    else:
+        scaled_img = img.copy()
     scaled_img = scaled_img.convertToFormat(QImage.Format.Format_ARGB32)
 
     w, h = scaled_img.width(), scaled_img.height()
@@ -54,19 +57,27 @@ def apply_luma_key(img: QImage, threshold: float, tolerance: float, softness: fl
     except Exception:
         return scaled_img
 
-    soft = max(1e-4, softness)
+    # Match FFmpeg `vf_lumakey.c` on limited-range BT.601 YUV (yuva420p):
+    # black/white/soft are integer thresholds in 0..255; Y = 16 + (65.481*R + 128.553*G + 24.966*B) / 255.
+    white = int((threshold + tolerance) * 255.0)
+    black = int((threshold - tolerance) * 255.0)
+    soft = int(softness * 255.0)
 
     for y in range(h):
         row = y * bpl
         for x in range(w):
             i = row + (x << 2)
             b, g, r, a = buf[i], buf[i + 1], buf[i + 2], buf[i + 3]
-            luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
-            dist = abs(luma - threshold)
-            if dist <= tolerance:
+            luma_y = 16 + int((65.481 * r + 128.553 * g + 24.966 * b) / 255.0 + 0.5)
+            if black <= luma_y <= white:
                 buf[i + 3] = 0
-            elif dist <= tolerance + soft:
-                buf[i + 3] = int(a * (dist - tolerance) / soft)
+            elif soft > 0:
+                if luma_y < black:
+                    d = black - luma_y
+                else:
+                    d = luma_y - white
+                if d < soft:
+                    buf[i + 3] = (a * d) // soft
     return scaled_img
 
 
@@ -81,11 +92,14 @@ def apply_chroma_key(
     if img.isNull():
         return img
 
-    scaled_img = img.scaled(
-        QSize(400, 400),
-        Qt.AspectRatioMode.KeepAspectRatio,
-        Qt.TransformationMode.FastTransformation,
-    )
+    if img.width() > 400 or img.height() > 400:
+        scaled_img = img.scaled(
+            QSize(400, 400),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.FastTransformation,
+        )
+    else:
+        scaled_img = img.copy()
     scaled_img = scaled_img.convertToFormat(QImage.Format.Format_ARGB32)
 
     width = scaled_img.width()
@@ -111,22 +125,25 @@ def apply_chroma_key(
     else:
         max_c = "r"
 
+    inv_sqrt3 = 1.0 / 1.7320508075688772
     for i in range(0, len(buf), 4):
         b = buf[i]
         g = buf[i + 1]
         r = buf[i + 2]
+        a = buf[i + 3]
 
         rn = r / 255.0
         gn = g / 255.0
         bn = b / 255.0
 
+        # Match FFmpeg `colorkey` Euclidean RGB distance normalized by sqrt(3) into [0, 1]
         cd_sq = (rn - tr) * (rn - tr) + (gn - tg) * (gn - tg) + (bn - tb) * (bn - tb)
-        cd = cd_sq ** 0.5
+        cd = (cd_sq ** 0.5) * inv_sqrt3
 
         if cd < similarity:
             buf[i + 3] = 0
         elif blend > 0.001 and cd < similarity + blend:
-            alpha = int(255 * (cd - similarity) / blend)
+            alpha = int(a * (cd - similarity) / blend)
             buf[i + 3] = max(0, min(255, alpha))
 
         # Apply despill if configured and pixel is not fully transparent

@@ -603,6 +603,22 @@ class LiveFramePreview(SubtitlePreviewWidget):
         blend = getattr(layer, "chroma_key_blend", 0.08)
         color = getattr(layer, "chroma_key_color", "#00FF00")
         spill = getattr(layer, "chroma_key_spill", 0.0)
+
+        luma_enabled = getattr(layer, "luma_key_enabled", False)
+        luma_t = getattr(layer, "luma_key_threshold", 0.10)
+        luma_o = getattr(layer, "luma_key_tolerance", 0.05)
+        luma_s = getattr(layer, "luma_key_softness", 0.05)
+
+        blur_sigma = float(getattr(layer, "blur", 0.0) or 0.0)
+        cg = getattr(layer, "color_grade", None)
+        cg_key = None
+        if cg is not None and cg.is_active():
+            cg_key = (
+                tuple(tuple(p) for p in cg.curve_m),
+                tuple(tuple(p) for p in cg.curve_r),
+                tuple(tuple(p) for p in cg.curve_g),
+                tuple(tuple(p) for p in cg.curve_b),
+            )
         
         crop_t = getattr(layer, "crop_t", 0)
         crop_b = getattr(layer, "crop_b", 0)
@@ -610,13 +626,14 @@ class LiveFramePreview(SubtitlePreviewWidget):
         crop_r = getattr(layer, "crop_r", 0)
         size_val = getattr(layer, "size", 100)
         
-        cache_key = img.cacheKey()
+        state_key = (
+            img.cacheKey(), chroma_enabled, sim, blend, color, spill,
+            luma_enabled, luma_t, luma_o, luma_s, blur_sigma, cg_key,
+            crop_t, crop_b, crop_l, crop_r, size_val,
+        )
         cached = self._processed_logos_cache.get(index)
-        if (cached and cached[0] == cache_key and cached[1] == chroma_enabled 
-                and cached[2] == sim and cached[3] == blend and cached[4] == color 
-                and cached[5] == crop_t and cached[6] == crop_b and cached[7] == crop_l 
-                and cached[8] == crop_r and cached[9] == size_val and (len(cached) > 11 and cached[10] == spill)):
-            return cached[11]
+        if cached and cached[0] == state_key:
+            return cached[1]
             
         # 1. Apply Crop
         layer_w_virt = size_val
@@ -634,14 +651,26 @@ class LiveFramePreview(SubtitlePreviewWidget):
         
         proc_img = img.copy(src_l, src_t, img.width() - src_l - src_r, img.height() - src_t - src_b)
         
-        # 2. Apply Chroma Key
+        # 2. Apply Chroma Key or Luma Key (mutually exclusive, matching FFmpeg export)
         if chroma_enabled:
             proc_img = self._apply_chroma_key(proc_img, sim, blend, color, spill)
+        elif luma_enabled:
+            from ui.layer_canvas_utils import apply_luma_key
+            proc_img = apply_luma_key(proc_img, luma_t, luma_o, luma_s)
+
+        # 3. Apply Blur (scaled proportionally to preview image vs export target width)
+        if blur_sigma > 0.05:
+            from ui.layer_canvas_utils import apply_blur
+            target_w = max(1, int(size_val))
+            scaled_sigma = max(0.2, blur_sigma * (proc_img.width() / float(target_w))) if proc_img.width() < target_w else blur_sigma
+            proc_img = apply_blur(proc_img, scaled_sigma)
+
+        # 4. Apply Color Grading Curves
+        if cg_key is not None:
+            from core.color_preview import grade_qimage
+            proc_img = grade_qimage(proc_img, cg)
             
-        self._processed_logos_cache[index] = (
-            cache_key, chroma_enabled, sim, blend, color, 
-            crop_t, crop_b, crop_l, crop_r, size_val, spill, proc_img
-        )
+        self._processed_logos_cache[index] = (state_key, proc_img)
         return proc_img
 
     def _apply_chroma_key(self, img: QImage, similarity: float, blend: float, color: str, spill: float = 0.0) -> QImage:

@@ -11,12 +11,12 @@ from PyQt6.QtGui import QPainter, QColor, QPen, QPainterPath, QImage
 
 from core.curves import sample_curve
 
-# Light theme to match the app.
-_BG = "#ffffff"
-_GRID = "#ececef"
-_DIAG = "#d1d1d6"
-_BORDER = "#c7c7cc"
-_CH_COLOR = {"m": "#2c2c2e", "r": "#e5484d", "g": "#30a46c", "b": "#3b82f6"}
+# Dark Studio Carbon palette to match the broadcast workbench.
+_BG = "#111214"
+_GRID = "#1f2127"
+_DIAG = "#2e313a"
+_BORDER = "#31343d"
+_CH_COLOR = {"m": "#eceef2", "r": "#e5484d", "g": "#4ea87a", "b": "#5b9bf8"}
 
 
 def _identity():
@@ -146,6 +146,15 @@ class CurveEditor(QWidget):
             return
         vx = max(0.0, min(1.0, vx))
         vy = max(0.0, min(1.0, vy))
+        # Prevent inserting a duplicate/too-close X (including endpoints 0.0 / 1.0):
+        # if clicking within 0.02 X of an existing point, move and drag that point.
+        for i, (x, _y) in enumerate(pts):
+            if abs(x - vx) < 0.02:
+                pts[i] = [x, vy]
+                self._drag = i
+                self.update()
+                self.changed.emit()
+                return
         idx = 0
         while idx < len(pts) and pts[idx][0] < vx:
             idx += 1

@@ -150,7 +150,7 @@ def _build_color_filter(cg: Optional["ColorGrade"]) -> str:
     from core.curves import is_identity, format_points, bake_points
     parts = [f"{ch}='{format_points(bake_points(pts))}'"
              for ch, pts in cg._channels() if not is_identity(pts)]
-    return ("curves=" + ":".join(parts)) if parts else ""
+    return ("curves=interp=pchip:" + ":".join(parts)) if parts else ""
 
 
 @dataclass

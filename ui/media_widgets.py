@@ -25,6 +25,20 @@ from PyQt6.QtWidgets import (
 
 from core.app_paths import get_ffmpeg_path, get_ffprobe_path
 from core.video_processor import FilePair
+from ui.theme import (
+    C_ACCENT,
+    C_BG,
+    C_BORDER,
+    C_CONTROL_BORDER,
+    C_DANGER,
+    C_ELEVATED_BG,
+    C_HOVER,
+    C_RAISED_BG,
+    C_SUCCESS,
+    C_TEXT,
+    C_TEXT_MUTED,
+    C_WARNING,
+)
 
 
 class FolderPicker(QWidget):
@@ -38,16 +52,16 @@ class FolderPicker(QWidget):
         self._dialog_title = "Chọn file"
 
         self.setStyleSheet(
-            "FolderPicker { background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 4px 6px; }"
+            f"FolderPicker {{ background-color: {C_BG}; border: 1px solid {C_BORDER}; border-radius: 5px; padding: 3px 5px; }}"
         )
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(8, 4, 8, 4)
-        lay.setSpacing(8)
+        lay.setContentsMargins(7, 4, 7, 4)
+        lay.setSpacing(7)
 
         self.lbl = QLabel(label, self)
         self.lbl.setMinimumWidth(max(58, self.lbl.sizeHint().width() + 4))
         self.lbl.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-        self.lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #475569;")
+        self.lbl.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {C_TEXT_MUTED}; background: transparent; border: none;")
 
         self.edit = QLineEdit(self)
         self.edit.setPlaceholderText(placeholder)
@@ -56,8 +70,8 @@ class FolderPicker(QWidget):
         self.edit.setMinimumWidth(84)
         self.edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.edit.setStyleSheet(
-            "QLineEdit { font-size: 11px; padding: 5px 8px; background-color: #ffffff; "
-            "border: 1px solid #cbd5e1; border-radius: 6px; color: #0f172a; }"
+            f"QLineEdit {{ font-size: 11px; padding: 4px 8px; background-color: {C_ELEVATED_BG}; "
+            f"border: 1px solid {C_CONTROL_BORDER}; border-radius: 4px; color: {C_TEXT}; }}"
         )
 
         self.btn = QPushButton("Chọn", self)
@@ -65,9 +79,9 @@ class FolderPicker(QWidget):
         self.btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn.setStyleSheet(
-            "QPushButton { font-size: 11px; padding: 5px 8px; background-color: #ffffff; "
-            "border: 1px solid #cbd5e1; border-radius: 6px; color: #0f172a; font-weight: 500; }"
-            "QPushButton:hover { background-color: #f1f5f9; border-color: #007aff; color: #007aff; }"
+            f"QPushButton {{ font-size: 11px; padding: 4px 8px; background-color: {C_RAISED_BG}; "
+            f"border: 1px solid {C_CONTROL_BORDER}; border-radius: 4px; color: {C_TEXT}; font-weight: 600; }}"
+            f"QPushButton:hover {{ background-color: {C_HOVER}; border-color: {C_ACCENT}; color: {C_ACCENT}; }}"
         )
         self.btn.clicked.connect(self._browse)
 
@@ -194,28 +208,28 @@ class PairTable(QTableWidget):
                 self.setItem(row, 0, item_idx)
 
                 item_audio = self._cell(Path(pair.audio_path).name if pair.audio_path else "—")
-                item_audio.setForeground(QColor("#007aff"))
+                item_audio.setForeground(QColor(C_TEXT))
                 self.setItem(row, 1, item_audio)
 
                 item_srt = self._cell(Path(pair.srt_path).name if pair.srt_path else "—")
-                item_srt.setForeground(QColor("#007aff"))
+                item_srt.setForeground(QColor(C_TEXT_MUTED))
                 self.setItem(row, 2, item_srt)
 
                 if not pair.audio_path:
-                    status_text = "✗ Thiếu file media"
-                    status_color = QColor("#ef4444")
+                    status_text = "Thiếu media"
+                    status_color = QColor(C_DANGER)
                 elif not pair.srt_path:
-                    status_text = "✗ Thiếu file SRT"
-                    status_color = QColor("#ef4444")
+                    status_text = "Thiếu SRT"
+                    status_color = QColor(C_DANGER)
                 elif pair.error == "Lệch file":
-                    status_text = "⚠️ Lệch file"
-                    status_color = QColor("#d97706")
+                    status_text = "Lệch file"
+                    status_color = QColor(C_WARNING)
                 elif pair.matched:
-                    status_text = "✓ Khớp"
-                    status_color = QColor("#10b981")
+                    status_text = "Khớp"
+                    status_color = QColor(C_SUCCESS)
                 else:
-                    status_text = f"✗ {pair.error}"
-                    status_color = QColor("#ef4444")
+                    status_text = f"{pair.error}"
+                    status_color = QColor(C_DANGER)
 
                 status_item = self._cell(status_text, center=True)
                 status_item.setForeground(status_color)

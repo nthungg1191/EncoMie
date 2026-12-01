@@ -25,7 +25,10 @@ def _clamp01(v):
 def _tangents(xs, ys):
     """Fritsch-Carlson monotone tangents."""
     n = len(xs)
-    d = [(ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]) for i in range(n - 1)]
+    d = [
+        0.0 if (xs[i + 1] - xs[i]) <= 1e-9 else (ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i])
+        for i in range(n - 1)
+    ]
     m = [0.0] * n
     m[0] = d[0]
     m[-1] = d[-1]
@@ -51,7 +54,16 @@ def _tangents(xs, ys):
 
 def sample_curve(points, n: int = 256):
     """Return `n` y-values (0..1) for x evenly spaced over [0, 1]."""
-    pts = sorted((float(x), float(y)) for x, y in points)
+    if not points:
+        return [i / (n - 1) for i in range(n)]
+    raw_pts = sorted((float(x), float(y)) for x, y in points)
+    # Deduplicate points with identical/near-identical X to avoid zero-width intervals
+    pts = []
+    for x, y in raw_pts:
+        if pts and abs(x - pts[-1][0]) <= 1e-9:
+            pts[-1] = (x, y)
+        else:
+            pts.append((x, y))
     if len(pts) == 1:
         return [_clamp01(pts[0][1])] * n
     xs = [p[0] for p in pts]
@@ -62,6 +74,12 @@ def sample_curve(points, n: int = 256):
     seg = 0
     for i in range(n):
         x = i / (n - 1)
+        if x <= xs[0]:
+            out.append(_clamp01(ys[0]))
+            continue
+        if x >= xs[-1]:
+            out.append(_clamp01(ys[-1]))
+            continue
         while seg < len(xs) - 2 and x > xs[seg + 1]:
             seg += 1
         x0, x1 = xs[seg], xs[seg + 1]

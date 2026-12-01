@@ -94,6 +94,7 @@ def run_nuitka(build_dir: Path, onefile: bool) -> Path:
         "--include-module=ui.curve_editor",
         "--include-module=ui.collapsible_section",
         "--include-module=ui.theme",
+        "--include-module=ui.icons",
         "--include-module=ui.color_picker",
         "--include-module=ui.media_widgets",
         "--include-module=ui.layer_canvas_utils",

@@ -169,13 +169,13 @@ class VideoLayoutPreview(QWidget):
         cw = self.width()
         ch = self.height()
 
-        # Draw dark canvas background
-        p.fillRect(0, 0, cw, ch, QColor("#0A0B10"))
+        # Draw dark canvas background (Broadcast Carbon surround)
+        p.fillRect(0, 0, cw, ch, QColor("#111214"))
 
         # Center workspace
         vx, vy, vw, vh = self._get_workspace_geometry()
         self._ws_x, self._ws_y, self._ws_w_rendered, self._ws_h_rendered = vx, vy, vw, vh
-        p.fillRect(vx, vy, vw, vh, QColor("#1e293b"))
+        p.fillRect(vx, vy, vw, vh, QColor("#18191c"))
         if self._bg_image and not self._bg_image.isNull():
             img_w = self._bg_image.width()
             img_h = self._bg_image.height()
@@ -191,12 +191,12 @@ class VideoLayoutPreview(QWidget):
             p.restore()
         
         # Workspace Border
-        p.setPen(QPen(QColor("#334155"), 1))
+        p.setPen(QPen(QColor("#26282e"), 1))
         p.drawRect(vx, vy, vw, vh)
 
         # Label background (only show if no bg image to reduce clutter)
         if not self._bg_image:
-            p.setPen(QPen(QColor("#475569")))
+            p.setPen(QPen(QColor("#636875")))
             p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
             p.drawText(QRect(vx, vy + 10, vw, 20), Qt.AlignmentFlag.AlignCenter, "VIDEO NỀN (BACKGROUND)")
 
@@ -283,8 +283,9 @@ class VideoLayoutPreview(QWidget):
             layer_img = self._layer_images.get(i)
             layer_opacity = getattr(cfg, "opacity", 1.0)
             if layer_img and not layer_img.isNull():
+                orig_w = layer_img.width()
                 layer_img = self._get_keyed_image(i, layer_img, cfg)
-                layer_img = self._get_blurred_image(i, layer_img, cfg)
+                layer_img = self._get_blurred_image(i, layer_img, cfg, orig_w=orig_w)
                 layer_img = self._get_color_graded_image(i, layer_img, cfg)
                 p.save()
                 p.setOpacity(layer_opacity)
@@ -733,23 +734,28 @@ class VideoLayoutPreview(QWidget):
         self._graded_images_cache[index] = (sig, out)
         return out
 
-    def _get_blurred_image(self, index: int, img: QImage, cfg) -> QImage:
+    def _get_blurred_image(self, index: int, img: QImage, cfg, orig_w: int = 0) -> QImage:
         """Approximate the render's gblur (sigma) on the preview via Qt's own
-        QGraphicsBlurEffect, so the on-screen layer matches the exported video."""
+        QGraphicsBlurEffect, scaling sigma when the preview image was downscaled."""
         if not hasattr(self, "_blurred_images_cache"):
             self._blurred_images_cache = {}
 
-        sigma = getattr(cfg, "blur", 0.0)
+        sigma = float(getattr(cfg, "blur", 0.0) or 0.0)
         if sigma <= 0.001 or img.isNull():
             return img
 
+        if orig_w > 0 and img.width() < orig_w:
+            eff_sigma = max(0.2, sigma * (img.width() / float(orig_w)))
+        else:
+            eff_sigma = sigma
+
         cache_key = img.cacheKey()
         cached = self._blurred_images_cache.get(index)
-        if cached and cached[0] == cache_key and cached[1] == sigma:
+        if cached and cached[0] == cache_key and cached[1] == eff_sigma:
             return cached[2]
 
-        blurred = self._apply_blur(img, sigma)
-        self._blurred_images_cache[index] = (cache_key, sigma, blurred)
+        blurred = self._apply_blur(img, eff_sigma)
+        self._blurred_images_cache[index] = (cache_key, eff_sigma, blurred)
         return blurred
 
     @staticmethod

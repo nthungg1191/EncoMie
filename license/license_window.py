@@ -40,63 +40,64 @@ class LicenseWindow(QDialog):
         self.setWindowTitle("Kích Hoạt Bản Quyền - EncoMie")
         self.setMinimumSize(420, 300)
         self.resize(480, 320)
+        from ui.theme import apply_dark_titlebar
         self.setStyleSheet("""
             QDialog {
-                background-color: #0f172a;
-                color: #f8fafc;
-                font-family: 'Segoe UI', Arial, sans-serif;
+                background-color: #111214;
+                color: #eceef2;
+                font-family: 'Plus Jakarta Sans', 'Segoe UI', sans-serif;
             }
             QLabel {
-                color: #e2e8f0;
+                color: #eceef2;
             }
             QLineEdit {
-                background-color: #1e293b;
-                border: 1px solid #334155;
-                border-radius: 8px;
+                background-color: #131417;
+                border: 1px solid #31343d;
+                border-radius: 5px;
                 padding: 10px 14px;
-                color: #38bdf8;
-                font-family: 'Consolas', 'Courier New', monospace;
+                color: #e5993e;
+                font-family: 'IBM Plex Mono', 'Consolas', monospace;
                 font-size: 14px;
                 font-weight: bold;
             }
             QLineEdit:focus {
-                border: 1px solid #38bdf8;
+                border: 1px solid #e5993e;
             }
             QPushButton#btnActivate {
-                background: linear-gradient(135deg, #3b82f6, #8b5cf6);
-                background-color: #3b82f6;
-                color: #ffffff;
+                background-color: #e5993e;
+                color: #111214;
                 border: none;
-                border-radius: 8px;
-                padding: 12px 20px;
-                font-size: 14px;
-                font-weight: bold;
+                border-radius: 5px;
+                padding: 11px 20px;
+                font-size: 13px;
+                font-weight: 700;
             }
             QPushButton#btnActivate:hover {
-                background-color: #2563eb;
+                background-color: #f0a850;
             }
             QPushButton#btnCancel {
-                background-color: #334155;
-                color: #94a3b8;
-                border: none;
-                border-radius: 8px;
-                padding: 12px 20px;
-                font-size: 13px;
+                background-color: #212328;
+                color: #9499a6;
+                border: 1px solid #31343d;
+                border-radius: 5px;
+                padding: 11px 20px;
+                font-size: 12.5px;
             }
             QPushButton#btnCancel:hover {
-                background-color: #475569;
-                color: #ffffff;
+                background-color: #2a2d34;
+                color: #eceef2;
             }
             QProgressBar {
                 border: none;
-                background-color: #1e293b;
+                background-color: #18191c;
                 height: 4px;
                 border-radius: 2px;
             }
             QProgressBar::chunk {
-                background-color: #38bdf8;
+                background-color: #e5993e;
             }
         """)
+        apply_dark_titlebar(self)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 24)
@@ -203,47 +204,49 @@ class LicenseInfoDialog(QDialog):
         self.setWindowTitle("Thông Tin Bản Quyền - EncoMie Pro")
         self.setMinimumSize(420, 390)
         self.resize(480, 430)
+        from ui.theme import apply_dark_titlebar
         self.setStyleSheet("""
             QDialog {
-                background-color: #0f172a;
-                color: #f8fafc;
-                font-family: 'Segoe UI', Arial, sans-serif;
+                background-color: #111214;
+                color: #eceef2;
+                font-family: 'Plus Jakarta Sans', 'Segoe UI', sans-serif;
             }
             QLabel {
-                color: #e2e8f0;
+                color: #eceef2;
                 font-size: 13px;
             }
             QFrame#infoFrame {
-                background-color: #1e293b;
-                border: 1px solid #334155;
-                border-radius: 12px;
+                background-color: #18191c;
+                border: 1px solid #26282e;
+                border-radius: 6px;
             }
             QPushButton#btnDeactivate {
-                background-color: rgba(239, 68, 68, 0.15);
-                border: 1px solid rgba(239, 68, 68, 0.4);
-                color: #fca5a5;
-                border-radius: 8px;
+                background-color: rgba(217, 92, 92, 0.14);
+                border: 1px solid rgba(217, 92, 92, 0.40);
+                color: #ef8686;
+                border-radius: 5px;
                 padding: 9px 18px;
                 font-size: 12px;
                 font-weight: 600;
             }
             QPushButton#btnDeactivate:hover {
-                background-color: rgba(239, 68, 68, 0.35);
+                background-color: rgba(217, 92, 92, 0.28);
                 color: #ffffff;
             }
             QPushButton#btnClose {
-                background-color: #3b82f6;
-                color: #ffffff;
+                background-color: #e5993e;
+                color: #111214;
                 border: none;
-                border-radius: 8px;
+                border-radius: 5px;
                 padding: 9px 24px;
-                font-weight: bold;
+                font-weight: 700;
                 font-size: 12px;
             }
             QPushButton#btnClose:hover {
-                background-color: #2563eb;
+                background-color: #f0a850;
             }
         """)
+        apply_dark_titlebar(self)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)

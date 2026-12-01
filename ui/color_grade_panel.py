@@ -56,9 +56,9 @@ class ColorGradePanel(QWidget):
             b.setCheckable(True)
             b.setFixedHeight(20)
             b.setStyleSheet(
-                "QPushButton { font-size: 10px; padding: 0 6px; border: 1px solid #48484a;"
-                " border-radius: 3px; background: #2c2c2e; color: #aeaeb2; }"
-                "QPushButton:checked { background: #0a84ff; color: #fff; border-color: #0a84ff; }"
+                "QPushButton { font-size: 10px; padding: 0 6px; border: 1px solid #31343d;"
+                " border-radius: 3px; background: #131417; color: #9499a6; }"
+                "QPushButton:checked { background: #e5993e; color: #111214; border-color: #e5993e; font-weight: 700; }"
             )
             b.clicked.connect(lambda _c, k=key: self._editor.set_channel(k))
             self._ch_group.addButton(b)
@@ -124,10 +124,10 @@ class ColorGradePanel(QWidget):
 
     def set_config(self, cg):
         if cg is None:
-            return
-        if not isinstance(cg, ColorGrade):
+            cg = ColorGrade()
+        elif not isinstance(cg, ColorGrade):
             cg = ColorGrade.from_dict(cg)
-        self.chk_enabled.setChecked(bool(cg.enabled))
+        self.chk_enabled.setChecked(bool(cg.enabled) and not self._locked)
         self._editor.set_curves({
             "m": cg.curve_m, "r": cg.curve_r, "g": cg.curve_g, "b": cg.curve_b,
         })

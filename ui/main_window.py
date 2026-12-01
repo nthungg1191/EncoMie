@@ -262,58 +262,11 @@ class MainWindow(QMainWindow):
             self._show_license_window(mandatory=True)
 
     def _create_menu_bar(self):
+        from ui.theme import build_menubar_qss
         menubar = self.menuBar()
         self.setMenuBar(menubar)
         menubar.setVisible(True)
-        menubar.setStyleSheet("""
-            QMenuBar {
-                background-color: #ffffff;
-                color: #0f172a;
-                font-family: 'Segoe UI', 'Outfit', sans-serif;
-                font-size: 13px;
-                font-weight: 500;
-                padding: 3px 6px;
-                border-bottom: 1px solid #e2e8f0;
-            }
-            QMenuBar::item {
-                background-color: transparent;
-                color: #334155;
-                padding: 6px 12px;
-                border-radius: 6px;
-                margin-right: 2px;
-            }
-            QMenuBar::item:selected {
-                background-color: #f1f5f9;
-                color: #2563eb;
-                font-weight: 600;
-            }
-            QMenuBar::item:pressed {
-                background-color: #e2e8f0;
-                color: #1d4ed8;
-            }
-            QMenu {
-                background-color: #ffffff;
-                color: #1e293b;
-                border: 1px solid #cbd5e1;
-                padding: 6px;
-                border-radius: 8px;
-            }
-            QMenu::item {
-                padding: 7px 28px 7px 12px;
-                border-radius: 6px;
-                font-size: 13px;
-                color: #334155;
-            }
-            QMenu::item:selected {
-                background-color: #2563eb;
-                color: #ffffff;
-            }
-            QMenu::separator {
-                height: 1px;
-                background-color: #e2e8f0;
-                margin: 5px 8px;
-            }
-        """)
+        menubar.setStyleSheet(build_menubar_qss())
 
         # 1. File Menu
         file_menu = menubar.addMenu("File")
@@ -353,32 +306,34 @@ class MainWindow(QMainWindow):
         clear_log_act.setShortcut(QKeySequence("Ctrl+L"))
         clear_log_act.triggered.connect(self.log_text.clear)
 
+        from ui.icons import get_icon
+
         # 3. Run Menu
         run_menu = menubar.addMenu("Run")
-        start_run_act = run_menu.addAction("🚀 Bắt Đầu Render")
+        start_run_act = run_menu.addAction(get_icon("play", size=14), "Bắt Đầu Render")
         start_run_act.setShortcut(QKeySequence("Ctrl+R"))
         start_run_act.triggered.connect(self._start_render)
 
-        pause_run_act = run_menu.addAction("⏸ Tạm Dừng Render")
+        pause_run_act = run_menu.addAction(get_icon("pause", size=14), "Tạm Dừng Render")
         pause_run_act.setShortcut(QKeySequence("Ctrl+P"))
         pause_run_act.triggered.connect(self._toggle_pause_render)
 
-        stop_run_act = run_menu.addAction("⏹ Dừng Render")
+        stop_run_act = run_menu.addAction(get_icon("stop", size=14), "Dừng Render")
         stop_run_act.setShortcut(QKeySequence("Ctrl+Shift+R"))
         stop_run_act.triggered.connect(self._stop_render)
 
         # 4. Help Menu
         help_menu = menubar.addMenu("Help")
-        info_act = help_menu.addAction("🔑 Thông Tin License...")
+        info_act = help_menu.addAction(get_icon("key", size=14), "Thông Tin License...")
         info_act.setShortcut(QKeySequence("Ctrl+I"))
         info_act.triggered.connect(self._show_license_info)
 
-        act_act = help_menu.addAction("⚡ Kích Hoạt Key License...")
+        act_act = help_menu.addAction(get_icon("key", color="#e5993e", size=14), "Kích Hoạt Key License...")
         act_act.setShortcut(QKeySequence("Ctrl+K"))
         act_act.triggered.connect(lambda: self._show_license_window(mandatory=False))
 
         help_menu.addSeparator()
-        about_act = help_menu.addAction("ℹ️ Giới Thiệu EncoMie Pro...")
+        about_act = help_menu.addAction(get_icon("info", size=14), "Giới Thiệu EncoMie Pro...")
         about_act.setShortcut(QKeySequence("F1"))
         about_act.triggered.connect(self._show_about_dialog)
 
@@ -439,8 +394,9 @@ class MainWindow(QMainWindow):
         except ImportError:
             pass
 
-        from ui.theme import build_main_window_qss
+        from ui.theme import apply_dark_titlebar, build_main_window_qss
         self.setStyleSheet(build_main_window_qss())
+        apply_dark_titlebar(self)
 
     def _build_ui(self):
         # Enable top MenuBar
@@ -477,9 +433,9 @@ class MainWindow(QMainWindow):
         self.layer_tab_widget.tabBar().setUsesScrollButtons(False)
         self.layer_tab_widget.tabBar().setElideMode(Qt.TextElideMode.ElideNone)
         self.layer_tab_widget.setStyleSheet(
-            "QTabWidget::pane { border: 1px solid #e5e5ea; border-radius: 4px; background: #ffffff; }"
-            "QTabBar::tab { font-size: 10px; font-weight: bold; padding: 4px 10px; background: #f2f2f7; color: #636366; border: 1px solid #e5e5ea; }"
-            "QTabBar::tab:selected { background: #ffffff; color: #007aff; border-bottom: 2px solid #007aff; }"
+            "QTabWidget::pane { border: 1px solid #26282e; border-radius: 4px; background: #18191c; }"
+            "QTabBar::tab { font-size: 10.5px; font-weight: 600; padding: 4px 10px; background: #131417; color: #9499a6; border: 1px solid #26282e; }"
+            "QTabBar::tab:selected { background: #18191c; color: #e5993e; border-bottom: 2px solid #e5993e; }"
         )
         self.logo_layers = []
         for i in range(1, 6):
@@ -497,9 +453,9 @@ class MainWindow(QMainWindow):
         self.video_tab_widget.tabBar().setUsesScrollButtons(False)
         self.video_tab_widget.tabBar().setElideMode(Qt.TextElideMode.ElideNone)
         self.video_tab_widget.setStyleSheet(
-            "QTabWidget::pane { border: 1px solid #e2e8f0; border-radius: 8px; background: #ffffff; }"
-            "QTabBar::tab { font-size: 11px; font-weight: 600; padding: 5px 12px; background: #f8fafc; color: #64748b; border: 1px solid #e2e8f0; border-top-left-radius: 6px; border-top-right-radius: 6px; margin-right: 2px; }"
-            "QTabBar::tab:selected { background: #ffffff; color: #007aff; border-bottom: 2px solid #007aff; font-weight: 700; }"
+            "QTabWidget::pane { border: 1px solid #26282e; border-radius: 4px; background: #18191c; }"
+            "QTabBar::tab { font-size: 10.5px; font-weight: 600; padding: 4px 10px; background: #131417; color: #9499a6; border: 1px solid #26282e; }"
+            "QTabBar::tab:selected { background: #18191c; color: #e5993e; border-bottom: 2px solid #e5993e; }"
         )
         self.video_layer_widgets = []
         for i in range(1, 6):
@@ -517,7 +473,7 @@ class MainWindow(QMainWindow):
         self.main_splitter = splitter
         splitter.setHandleWidth(1)
         splitter.setChildrenCollapsible(False)
-        splitter.setStyleSheet("QSplitter::handle { background-color: #e2e8f0; }")
+        splitter.setStyleSheet("QSplitter::handle { background-color: #26282e; }")
 
         left   = self._build_left_panel()    # file selection
         middle = self._build_middle_panel()  # video player
@@ -542,21 +498,27 @@ class MainWindow(QMainWindow):
     # ---- Left panel ----
 
     def _build_left_panel(self) -> QWidget:
+        from ui.icons import get_icon
         panel = QWidget()
-        panel.setStyleSheet("background-color: #ffffff; border-right: 1px solid #e5e5ea;")
+        panel.setStyleSheet("background-color: #18191c; border-right: 1px solid #26282e;")
         lay = QVBoxLayout(panel)
-        lay.setContentsMargins(0, 8, 0, 8)
+        lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
         header_lay = QHBoxLayout()
-        header_lbl = QLabel("TỆP DỰ ÁN")
+        header_lbl = QLabel("Nguồn media")
         header_lbl.setToolTip("Project Media")
-        header_lbl.setStyleSheet("font-size: 12px; font-weight: bold; color: #1c1c1e;")
+        header_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #eceef2; border: none;")
         header_lay.addWidget(header_lbl)
         header_lay.addStretch()
-        
-        self.btn_refresh = QPushButton("⚡  Quét cặp")
-        self.btn_refresh.setStyleSheet("font-size: 10px; padding: 3px 8px; background-color: #f2f2f7; border: 1px solid #d1d1d6; color: #1c1c1e;")
+
+        self.btn_refresh = QPushButton("Quét cặp")
+        self.btn_refresh.setIcon(get_icon("refresh", size=13))
+        self.btn_refresh.setStyleSheet(
+            "QPushButton { font-size: 11px; padding: 3px 9px; background-color: #212328; "
+            "border: 1px solid #31343d; border-radius: 4px; color: #eceef2; }"
+            "QPushButton:hover { background-color: #2a2d34; border-color: #e5993e; color: #e5993e; }"
+        )
         self.btn_refresh.clicked.connect(self._scan_pairs)
         header_lay.addWidget(self.btn_refresh)
         lay.addLayout(header_lay)
@@ -567,9 +529,9 @@ class MainWindow(QMainWindow):
         sub_lay.setContentsMargins(0, 0, 0, 0)
         sub_lay.setSpacing(6)
 
-        self.pick_bg = FolderPicker("📁 Nền:", "Chọn file video nền")
-        self.pick_audio = FolderPicker("🎵 Media:", "Chọn file video/audio nguồn")
-        self.pick_srt = FolderPicker("✍️ Phụ đề:", "Chọn thư mục chứa file .srt")
+        self.pick_bg = FolderPicker("Nền:", "Chọn file video nền")
+        self.pick_audio = FolderPicker("Media:", "Chọn file video/audio nguồn")
+        self.pick_srt = FolderPicker("Phụ đề:", "Chọn thư mục chứa file .srt")
 
         self.pick_bg.set_mode("files")
         self.pick_audio.set_mode("files")
@@ -600,7 +562,7 @@ class MainWindow(QMainWindow):
 
         # Full-width summary label above action buttons
         self.lbl_pair_summary = QLabel("Chưa quét")
-        self.lbl_pair_summary.setStyleSheet("font-size: 11px; font-weight: 500; color: #475569; padding: 2px 0;")
+        self.lbl_pair_summary.setStyleSheet("font-size: 11px; font-weight: 500; color: #9499a6; padding: 2px 0; border: none;")
         self.lbl_pair_summary.setWordWrap(True)
         sub_lay.addWidget(self.lbl_pair_summary)
 
@@ -609,11 +571,11 @@ class MainWindow(QMainWindow):
         pair_btn_lay.setSpacing(6)
         self.btn_pair_select_all = QPushButton("Chọn hết")
         self.btn_pair_select_all.setToolTip("Chọn tất cả")
-        self.btn_pair_select_all.setStyleSheet("font-size: 11px; padding: 3px 8px;")
+        self.btn_pair_select_all.setStyleSheet("font-size: 11px; padding: 3px 9px;")
         self.btn_pair_select_all.clicked.connect(self._pair_select_all)
         self.btn_pair_deselect_all = QPushButton("Bỏ chọn")
         self.btn_pair_deselect_all.setToolTip("Bỏ chọn tất cả")
-        self.btn_pair_deselect_all.setStyleSheet("font-size: 11px; padding: 3px 8px;")
+        self.btn_pair_deselect_all.setStyleSheet("font-size: 11px; padding: 3px 9px;")
         self.btn_pair_deselect_all.clicked.connect(self._pair_deselect_all)
         pair_btn_lay.addWidget(self.btn_pair_select_all)
         pair_btn_lay.addWidget(self.btn_pair_deselect_all)
@@ -628,8 +590,8 @@ class MainWindow(QMainWindow):
         vid_lay.setContentsMargins(0, 0, 0, 0)
         vid_lay.setSpacing(6)
 
-        self.pick_vid_src = FolderPicker("🎥 Nguồn:", "Chọn thư mục video nguồn")
-        self.pick_vid_bg = FolderPicker("📁 Nền:", "Chọn file video nền (tùy chọn)")
+        self.pick_vid_src = FolderPicker("Nguồn:", "Chọn thư mục video nguồn")
+        self.pick_vid_bg = FolderPicker("Nền:", "Chọn file video nền (tùy chọn)")
 
         self.pick_vid_bg.set_mode("files")
         self.pick_vid_bg.set_file_dialog(
@@ -669,7 +631,7 @@ class MainWindow(QMainWindow):
 
         # Full-width video summary label above action buttons
         self.lbl_vid_summary = QLabel("Chưa quét")
-        self.lbl_vid_summary.setStyleSheet("font-size: 11px; font-weight: 500; color: #475569; padding: 2px 0;")
+        self.lbl_vid_summary.setStyleSheet("font-size: 11px; font-weight: 500; color: #9499a6; padding: 2px 0; border: none;")
         self.lbl_vid_summary.setWordWrap(True)
         vid_lay.addWidget(self.lbl_vid_summary)
 
@@ -678,11 +640,11 @@ class MainWindow(QMainWindow):
         vid_btn_lay.setSpacing(6)
         self.btn_vid_select_all = QPushButton("Chọn hết")
         self.btn_vid_select_all.setToolTip("Chọn tất cả")
-        self.btn_vid_select_all.setStyleSheet("font-size: 11px; padding: 3px 8px;")
+        self.btn_vid_select_all.setStyleSheet("font-size: 11px; padding: 3px 9px;")
         self.btn_vid_select_all.clicked.connect(self._vid_select_all)
         self.btn_vid_deselect_all = QPushButton("Bỏ chọn")
         self.btn_vid_deselect_all.setToolTip("Bỏ chọn tất cả")
-        self.btn_vid_deselect_all.setStyleSheet("font-size: 11px; padding: 3px 8px;")
+        self.btn_vid_deselect_all.setStyleSheet("font-size: 11px; padding: 3px 9px;")
         self.btn_vid_deselect_all.clicked.connect(self._vid_deselect_all)
         vid_btn_lay.addWidget(self.btn_vid_select_all)
         vid_btn_lay.addWidget(self.btn_vid_deselect_all)
@@ -696,32 +658,36 @@ class MainWindow(QMainWindow):
 
     def _build_middle_panel(self) -> QWidget:
         panel = QWidget()
-        panel.setStyleSheet("background-color: #f8fafc;")
+        panel.setStyleSheet("background-color: #111214;")
         lay = QVBoxLayout(panel)
-        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
-        # Viewport Header Bar (Matching Light Theme UI Mockup)
+        # Reference Monitor Header Bar (Broadcast Carbon)
         v_header = QWidget()
-        v_header.setFixedHeight(36)
-        v_header.setStyleSheet("background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px;")
+        v_header.setFixedHeight(34)
+        v_header.setStyleSheet("background-color: #18191c; border: 1px solid #26282e; border-radius: 5px;")
         vh_lay = QHBoxLayout(v_header)
         vh_lay.setContentsMargins(12, 4, 12, 4)
-        vh_lay.setSpacing(8)
+        vh_lay.setSpacing(10)
 
-        vh_title = QLabel("🖥  XEM TRƯỚC")
-        vh_title.setToolTip("XEM TRƯỚC (LIVE MONITOR)")
-        vh_title.setStyleSheet("font-size: 11px; font-weight: 700; color: #0f172a;")
-        
+        vh_title = QLabel("Xem trước")
+        vh_title.setToolTip("Reference Monitor")
+        vh_title.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #eceef2; border: none;")
+
         self.lbl_viewport_res = QLabel("1280x720")
         self.lbl_viewport_res.setToolTip("1280x720 (16:9 HD)")
-        self.lbl_viewport_res.setStyleSheet("font-size: 10px; font-weight: 500; color: #64748b;")
+        self.lbl_viewport_res.setStyleSheet(
+            "font-family: 'IBM Plex Mono', 'Consolas', monospace; font-size: 11px; "
+            "font-weight: 500; color: #9499a6; border: none;"
+        )
 
-        vh_badge = QLabel("● Live")
+        vh_badge = QLabel("Live")
         vh_badge.setToolTip("Live Sync 1:1")
         vh_badge.setStyleSheet(
-            "background-color: #ecfdf5; color: #059669; border: 1px solid #a7f3d0; "
-            "border-radius: 6px; padding: 2px 6px; font-size: 9px; font-weight: 600;"
+            "background-color: rgba(78, 168, 122, 0.14); color: #4ea87a; "
+            "border: 1px solid rgba(78, 168, 122, 0.35); border-radius: 4px; "
+            "padding: 2px 7px; font-size: 10px; font-weight: 600;"
         )
 
         vh_lay.addWidget(vh_title)
@@ -855,11 +821,11 @@ class MainWindow(QMainWindow):
                 src_idx = ctrl.cmb_source_type.currentIndex()
                 path_to_load = ""
                 if src_idx == 0:  # Video nền (Background video)
-                    bg_files = self.pick_vid_bg.selected_files()
+                    bg_files = self.pick_bg.selected_files()
                     if bg_files:
                         path_to_load = bg_files[0]
                 elif src_idx == 1:  # Theo danh sách chạy (Video nguồn)
-                    selected_ranges = self.vid_batch_table.selectedRanges()
+                    selected_ranges = self.pair_table.selectedRanges()
                     if selected_ranges:
                         row = selected_ranges[0].topRow()
                         if 0 <= row < len(self._pairs):
@@ -910,18 +876,19 @@ class MainWindow(QMainWindow):
             self._update_logo_preview_frames()
 
     def _build_right_panel(self) -> QWidget:
+        from ui.icons import get_icon
         panel = QWidget()
         panel.setMinimumWidth(360)
-        panel.setStyleSheet("background-color: #ffffff; border-left: 1px solid #e5e5ea;")
+        panel.setStyleSheet("background-color: #18191c; border-left: 1px solid #26282e;")
         lay = QVBoxLayout(panel)
-        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
-        # --- Flat Segmented Control Inspector Tab Bar ---
+        # --- Docked Carbon Inspector Tab Bar ---
         tab_selector = QWidget()
-        tab_selector.setFixedHeight(36)
+        tab_selector.setFixedHeight(34)
         tab_selector.setStyleSheet(
-            "background-color: #f1f5f9; border: 1px solid #e2e8f0; border-radius: 8px;"
+            "background-color: #131417; border: 1px solid #26282e; border-radius: 5px;"
         )
         ts_lay = QHBoxLayout(tab_selector)
         ts_lay.setContentsMargins(3, 3, 3, 3)
@@ -929,20 +896,21 @@ class MainWindow(QMainWindow):
 
         self.inspector_tab_buttons = []
         tab_specs = [
-            ("Phụ đề", "Chỉnh kiểu phụ đề"),
-            ("Lớp", "Cấu hình 5 lớp"),
-            ("Xuất", "Xuất video"),
+            ("Phụ đề", "Chỉnh kiểu phụ đề", "subtitles"),
+            ("Lớp", "Cấu hình 5 lớp", "layers"),
+            ("Xuất", "Xuất video", "export"),
         ]
-        for i, (text, tooltip) in enumerate(tab_specs):
+        for i, (text, tooltip, icon_name) in enumerate(tab_specs):
             btn = QPushButton(text)
+            btn.setIcon(get_icon(icon_name, color="#9499a6", active_color="#e5993e", size=13))
             btn.setToolTip(tooltip)
             btn.setCheckable(True)
-            btn.setFixedHeight(28)
+            btn.setFixedHeight(26)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setStyleSheet(
-                "QPushButton { background: transparent; color: #64748b; border: none; font-size: 11px; font-weight: 600; border-radius: 6px; }"
-                "QPushButton:hover { color: #0f172a; background: rgba(255, 255, 255, 0.5); }"
-                "QPushButton:checked { color: #007aff; background-color: #ffffff; border: 1px solid #cbd5e1; font-weight: 700; }"
+                "QPushButton { background: transparent; color: #9499a6; border: none; font-size: 11.5px; font-weight: 600; border-radius: 4px; }"
+                "QPushButton:hover { color: #eceef2; background: #212328; }"
+                "QPushButton:checked { color: #eceef2; background-color: #18191c; border-bottom: 2px solid #e5993e; font-weight: 700; }"
             )
             if i == 0:
                 btn.setChecked(True)
@@ -966,38 +934,38 @@ class MainWindow(QMainWindow):
         # Preset bar (Moved from middle panel)
         preset_bar = QWidget()
         preset_bar.setFixedHeight(32)
-        preset_bar.setStyleSheet("background: #ffffff; border-radius: 4px; border: 1px solid #e5e5ea;")
+        preset_bar.setStyleSheet("background: #131417; border-radius: 4px; border: 1px solid #26282e;")
         pst_lay = QHBoxLayout(preset_bar)
         pst_lay.setContentsMargins(8, 0, 8, 0)
         pst_lay.setSpacing(6)
 
         title = QLabel("Mẫu:")
         title.setToolTip("Mẫu kiểu phụ đề")
-        title.setStyleSheet("color: #636366; font-size: 10px; font-weight: bold;")
+        title.setStyleSheet("color: #9499a6; font-size: 11px; font-weight: 600; border: none;")
         pst_lay.addWidget(title)
 
         self.cmb_preset = QComboBox()
         self.cmb_preset.setMinimumWidth(84)
         self.cmb_preset.setStyleSheet(
-            "QComboBox { background: #ffffff; color: #1c1c1e; border: 1px solid #e5e5ea; "
+            "QComboBox { background: #18191c; color: #eceef2; border: 1px solid #31343d; "
             "border-radius: 4px; padding: 0px 8px; font-size: 11px; height: 24px; }"
         )
         self.cmb_preset.currentIndexChanged.connect(self._on_preset_changed)
         pst_lay.addWidget(self.cmb_preset, 1)
 
-        for icon, tip, handler in [
-            ("💾", "Lưu mẫu", self._on_save_preset),
-            ("🗑", "Xóa mẫu", self._on_delete_preset_inline),
+        for label_txt, tip, handler in [
+            ("Lưu", "Lưu mẫu", self._on_save_preset),
+            ("Xóa", "Xóa mẫu", self._on_delete_preset_inline),
             ("↺", "Khôi phục mặc định", self._on_reset_defaults_inline),
         ]:
-            btn = QPushButton(icon)
-            btn.setFixedSize(26, 22)
+            btn = QPushButton(label_txt)
+            btn.setMinimumSize(28, 22)
             btn.setToolTip(tip)
             btn.setAccessibleName(tip)
             btn.setStyleSheet(
-                "QPushButton { background: #ffffff; color: #1c1c1e; border: 1px solid #e5e5ea; "
-                "border-radius: 4px; font-size: 11px; padding: 0; }"
-                "QPushButton:hover { background: #007aff; border-color: #007aff; color: white; }"
+                "QPushButton { background: #212328; color: #eceef2; border: 1px solid #31343d; "
+                "border-radius: 4px; font-size: 10.5px; padding: 0 6px; }"
+                "QPushButton:hover { background: #2a2d34; border-color: #e5993e; color: #e5993e; }"
             )
             btn.clicked.connect(handler)
             pst_lay.addWidget(btn)
@@ -1005,27 +973,25 @@ class MainWindow(QMainWindow):
         tab_sub_lay.addWidget(preset_bar)
 
         # Configure and connect pre-instantiated Subtitle Style Editor
-        # self.style_panel._preview.setVisible(False) # Keep it visible since it's moved to middle panel
         self.style_panel.style_changed.connect(self._on_style_changed)
         tab_sub_lay.addWidget(self.style_panel, 1)
 
-        # Timing Tools (Moved from right panel)
+        # Timing Tools
         grp_timing = QGroupBox("Công cụ thời gian")
         grp_timing.setStyleSheet(
-            "QGroupBox { font-size: 11px; font-weight: 600; color: #374151; }"
+            "QGroupBox { font-size: 11px; font-weight: 600; color: #eceef2; }"
         )
         timing_lay = QHBoxLayout(grp_timing)
         timing_lay.setContentsMargins(8, 8, 8, 8)
         timing_lay.setSpacing(6)
 
-        self.btn_first_to_zero = QPushButton("⏮  Dời về 0s")
+        self.btn_first_to_zero = QPushButton("Dời về 0s")
         self.btn_first_to_zero.setAccessibleName("Dời phụ đề đầu tiên về 0 giây")
         self.btn_first_to_zero.setStyleSheet(
-            "QPushButton { min-height: 30px; font-size: 11px; font-weight: 600; color: white; "
-            "background: #007aff; border: 1px solid #007aff; border-radius: 5px; padding: 0 10px; }"
-            "QPushButton:hover { background: #0066d6; }"
-            "QPushButton:focus { border: 2px solid #60a5fa; }"
-            "QPushButton:disabled { background: #a8c9ee; border-color: #a8c9ee; color: #f8fafc; }"
+            "QPushButton { min-height: 28px; font-size: 11px; font-weight: 700; color: #111214; "
+            "background: #e5993e; border: 1px solid #e5993e; border-radius: 4px; padding: 0 10px; }"
+            "QPushButton:hover { background: #f0a850; border-color: #f0a850; }"
+            "QPushButton:disabled { background: #26282e; border-color: #26282e; color: #636875; }"
         )
         self.btn_first_to_zero.setToolTip(
             "Dời toàn bộ thời gian để phụ đề đầu tiên bắt đầu tại 0 giây."
@@ -1033,14 +999,13 @@ class MainWindow(QMainWindow):
         self.btn_first_to_zero.clicked.connect(self._on_first_sub_to_zero)
         timing_lay.addWidget(self.btn_first_to_zero)
 
-        self.btn_undo_timing = QPushButton("↩  Hoàn tác")
+        self.btn_undo_timing = QPushButton("Hoàn tác")
         self.btn_undo_timing.setAccessibleName("Hoàn tác thay đổi thời gian")
         self.btn_undo_timing.setStyleSheet(
-            "QPushButton { min-height: 30px; font-size: 11px; color: #334155; background: transparent; "
-            "border: 1px solid #94a3b8; border-radius: 5px; padding: 0 10px; }"
-            "QPushButton:hover { background: #f1f5f9; border-color: #007aff; }"
-            "QPushButton:focus { border: 2px solid #007aff; }"
-            "QPushButton:disabled { color: #9ca3af; border-color: #d1d5db; background: #f8fafc; }"
+            "QPushButton { min-height: 28px; font-size: 11px; color: #eceef2; background: #212328; "
+            "border: 1px solid #31343d; border-radius: 4px; padding: 0 10px; }"
+            "QPushButton:hover { background: #2a2d34; border-color: #e5993e; }"
+            "QPushButton:disabled { color: #636875; border-color: #26282e; background: #16171a; }"
         )
         self.btn_undo_timing.setToolTip("Hoàn tác lần thay đổi thời gian gần nhất.")
         self.btn_undo_timing.setEnabled(False)
@@ -1074,9 +1039,9 @@ class MainWindow(QMainWindow):
         tab_export_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         tab_export_scroll.setStyleSheet(
             "QScrollArea { background: transparent; border: none; }"
-            "QScrollBar:vertical { width: 6px; background: #f8fafc; border-radius: 3px; }"
-            "QScrollBar::handle:vertical { background: #cbd5e1; border-radius: 3px; min-height: 20px; }"
-            "QScrollBar::handle:vertical:hover { background: #94a3b8; }"
+            "QScrollBar:vertical { width: 6px; background: transparent; border-radius: 3px; }"
+            "QScrollBar::handle:vertical { background: #31343d; border-radius: 3px; min-height: 20px; }"
+            "QScrollBar::handle:vertical:hover { background: #454954; }"
         )
 
         tab_export = QWidget()
@@ -1087,8 +1052,8 @@ class MainWindow(QMainWindow):
         tab_export_lay.setSpacing(6)
 
         # 1. Thư mục xuất video
-        grp_output = QGroupBox("📤  Thư mục xuất video", tab_export)
-        grp_output.setStyleSheet("QGroupBox { font-size: 11px; font-weight: bold; }")
+        grp_output = QGroupBox("Thư mục xuất video", tab_export)
+        grp_output.setStyleSheet("QGroupBox { font-size: 11px; font-weight: 600; }")
         out_lay = QVBoxLayout(grp_output)
         out_lay.setContentsMargins(6, 6, 6, 6)
         self.pick_output = FolderPicker("Xuất:", "Chọn thư mục xuất video", parent=grp_output)
@@ -1096,16 +1061,16 @@ class MainWindow(QMainWindow):
         out_lay.addWidget(self.pick_output)
         tab_export_lay.addWidget(grp_output)
 
-        # 2. Thông số Render
-        grp_render = QGroupBox("⚙️  Thông số Render", tab_export)
-        grp_render.setStyleSheet("QGroupBox { font-size: 11px; font-weight: bold; }")
+        # 2. Thông số xuất
+        grp_render = QGroupBox("Thông số xuất", tab_export)
+        grp_render.setStyleSheet("QGroupBox { font-size: 11px; font-weight: 600; }")
         r_lay = QVBoxLayout(grp_render)
         r_lay.setSpacing(4)
         r_lay.setContentsMargins(0, 6, 0, 6)
 
         # Target Resolution Dropdown
         res_lbl = QLabel("Độ phân giải:", grp_render)
-        res_lbl.setStyleSheet("font-size: 11px; color: #8e8e93;")
+        res_lbl.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
         r_lay.addWidget(res_lbl)
         
         self.cmb_resolution = QComboBox(grp_render)
@@ -1117,7 +1082,7 @@ class MainWindow(QMainWindow):
         r_lay.addWidget(self.cmb_resolution)
 
         codec_lbl = QLabel("Codec xuất:", grp_render)
-        codec_lbl.setStyleSheet("font-size: 11px; color: #636366;")
+        codec_lbl.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
         r_lay.addWidget(codec_lbl)
 
         self.cmb_codec = QComboBox(grp_render)
@@ -1133,7 +1098,7 @@ class MainWindow(QMainWindow):
         fps_col.setSpacing(2)
         fps_lbl = QLabel("Khung hình (FPS):", grp_render)
         fps_lbl.setWordWrap(True)
-        fps_lbl.setStyleSheet("font-size: 11px; color: #636366;")
+        fps_lbl.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
         fps_col.addWidget(fps_lbl)
 
         self.cmb_fps = QComboBox(grp_render)
@@ -1151,7 +1116,7 @@ class MainWindow(QMainWindow):
         conc_col.setSpacing(2)
         concurrent_lbl = QLabel("Render song song:", grp_render)
         concurrent_lbl.setWordWrap(True)
-        concurrent_lbl.setStyleSheet("font-size: 11px; color: #636366;")
+        concurrent_lbl.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
         conc_col.addWidget(concurrent_lbl)
 
         self.spn_concurrent = QSpinBox(grp_render)
@@ -1165,14 +1130,14 @@ class MainWindow(QMainWindow):
         r_lay.addLayout(perf_row)
 
         speed_lbl = QLabel("Tốc độ chậm của video nền:", grp_render)
-        speed_lbl.setStyleSheet("font-size: 11px; color: #8e8e93;")
+        speed_lbl.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
         r_lay.addWidget(speed_lbl)
 
         speed_row = QHBoxLayout()
         speed_row.setSpacing(6)
 
         min_lbl = QLabel("Min:", grp_render)
-        min_lbl.setStyleSheet("font-size: 11px; color: #8e8e93;")
+        min_lbl.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
         speed_row.addWidget(min_lbl)
 
         self.spn_slow_min = QDoubleSpinBox(grp_render)
@@ -1185,7 +1150,7 @@ class MainWindow(QMainWindow):
         speed_row.addWidget(self.spn_slow_min, 1)
 
         max_lbl = QLabel("Max:", grp_render)
-        max_lbl.setStyleSheet("font-size: 11px; color: #8e8e93;")
+        max_lbl.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
         speed_row.addWidget(max_lbl)
 
         self.spn_slow_max = QDoubleSpinBox(grp_render)
@@ -1203,7 +1168,7 @@ class MainWindow(QMainWindow):
         zoom_row = QHBoxLayout()
         zoom_row.setSpacing(6)
         zoom_lbl = QLabel("Thu phóng nền:", grp_render)
-        zoom_lbl.setStyleSheet("font-size: 11px; color: #8e8e93;")
+        zoom_lbl.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
         zoom_lbl.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         zoom_row.addWidget(zoom_lbl)
 
@@ -1235,76 +1200,80 @@ class MainWindow(QMainWindow):
 
         # 3. Render controls
         grp_ctrl = QGroupBox("Tiến trình", tab_export)
-        grp_ctrl.setStyleSheet("QGroupBox { font-size: 11px; font-weight: bold; }")
+        grp_ctrl.setStyleSheet("QGroupBox { font-size: 11px; font-weight: 600; }")
         ctrl_lay = QVBoxLayout(grp_ctrl)
-        ctrl_lay.setSpacing(4)
-        ctrl_lay.setContentsMargins(6, 6, 6, 6)
+        ctrl_lay.setSpacing(6)
+        ctrl_lay.setContentsMargins(8, 8, 8, 8)
 
         self.progress_bar = QProgressBar(grp_ctrl)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setFixedHeight(16)
         self.progress_bar.setStyleSheet(
-            "QProgressBar { border: 1px solid #d1d1d6; border-radius: 4px; "
-            "background: #e5e5ea; text-align: center; font-size: 10px; color: #1c1c1e; }"
-            "QProgressBar::chunk { background: #007aff; border-radius: 3px; }"
+            "QProgressBar { border: 1px solid #26282e; border-radius: 3px; "
+            "background: #131417; text-align: center; font-size: 10px; color: #eceef2; }"
+            "QProgressBar::chunk { background: #e5993e; border-radius: 2px; }"
         )
         ctrl_lay.addWidget(self.progress_bar)
 
         self.lbl_status = QLabel("Sẵn sàng", grp_ctrl)
         self.lbl_status.setWordWrap(True)
-        self.lbl_status.setStyleSheet("font-size: 11px; color: #636366;")
+        self.lbl_status.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
         ctrl_lay.addWidget(self.lbl_status)
 
         self.btn_render = QPushButton("Xuất video", grp_ctrl)
+        self.btn_render.setIcon(get_icon("play", color="#111214", active_color="#111214", disabled_color="#636875", size=13))
         self.btn_render.setToolTip("Bắt đầu xuất video")
-        self.btn_render.setFixedHeight(30)
+        self.btn_render.setFixedHeight(32)
         self.btn_render.setStyleSheet(
-            "QPushButton { background: #007aff; color: white; font-size: 11px; "
-            "font-weight: bold; border-radius: 5px; border: none; }"
-            "QPushButton:hover { background: #0062cc; }"
-            "QPushButton:disabled { background: #e5e5ea; color: #a1a1aa; }"
+            "QPushButton { background: #e5993e; color: #111214; font-size: 12px; "
+            "font-weight: 700; border-radius: 5px; border: 1px solid #e5993e; }"
+            "QPushButton:hover { background: #f0a850; border-color: #f0a850; }"
+            "QPushButton:disabled { background: #212328; border-color: #26282e; color: #636875; }"
         )
         self.btn_render.clicked.connect(self._start_render)
         ctrl_lay.addWidget(self.btn_render)
 
         btn_row = QGridLayout()
         btn_row.setHorizontalSpacing(6)
-        btn_row.setVerticalSpacing(4)
+        btn_row.setVerticalSpacing(5)
 
         self.btn_pause = QPushButton("Tạm dừng", grp_ctrl)
+        self.btn_pause.setIcon(get_icon("pause", color="#eceef2", active_color="#eceef2", disabled_color="#525660", size=12))
         self.btn_pause.setToolTip("Tạm dừng hoặc tiếp tục xuất video")
-        self.btn_pause.setFixedHeight(24)
+        self.btn_pause.setFixedHeight(26)
         self.btn_pause.setEnabled(False)
         self.btn_pause.setStyleSheet(
-            "QPushButton { background: #fef3c7; color: #d97706; font-size: 10.5px; "
-            "font-weight: bold; border-radius: 4px; border: 1px solid #fde68a; }"
-            "QPushButton:hover { background: #fde68a; }"
-            "QPushButton:disabled { background: #f8fafc; color: #cbd5e1; border-color: #e2e8f0; }"
+            "QPushButton { background: #212328; color: #eceef2; font-size: 11px; "
+            "font-weight: 600; border-radius: 4px; border: 1px solid #31343d; }"
+            "QPushButton:hover { background: #2a2d34; border-color: #e5993e; }"
+            "QPushButton:disabled { background: #16171a; color: #525660; border-color: #26282e; }"
         )
         self.btn_pause.clicked.connect(self._toggle_pause_render)
         btn_row.addWidget(self.btn_pause, 0, 0)
 
         self.btn_stop = QPushButton("Hủy render", grp_ctrl)
+        self.btn_stop.setIcon(get_icon("stop", color="#ef8686", active_color="#ffffff", disabled_color="#525660", size=12))
         self.btn_stop.setToolTip("Hủy tiến trình xuất video đang chạy")
-        self.btn_stop.setFixedHeight(24)
+        self.btn_stop.setFixedHeight(26)
         self.btn_stop.setEnabled(False)
         self.btn_stop.setStyleSheet(
-            "QPushButton { background: #fee2e2; color: #dc2626; font-size: 10.5px; "
-            "font-weight: bold; border-radius: 4px; border: 1px solid #fca5a5; }"
-            "QPushButton:hover { background: #fca5a5; }"
-            "QPushButton:disabled { background: #f8fafc; color: #cbd5e1; border-color: #e2e8f0; }"
+            "QPushButton { background: rgba(217, 92, 92, 0.14); color: #ef8686; font-size: 11px; "
+            "font-weight: 600; border-radius: 4px; border: 1px solid rgba(217, 92, 92, 0.40); }"
+            "QPushButton:hover { background: rgba(217, 92, 92, 0.25); color: #ffffff; }"
+            "QPushButton:disabled { background: #16171a; color: #525660; border-color: #26282e; }"
         )
         self.btn_stop.clicked.connect(self._stop_render)
         btn_row.addWidget(self.btn_stop, 0, 1)
 
         self.btn_export = QPushButton("Xuất JSON", grp_ctrl)
+        self.btn_export.setIcon(get_icon("json", color="#9499a6", active_color="#eceef2", size=12))
         self.btn_export.setToolTip("Xuất cấu hình dự án ra JSON")
-        self.btn_export.setFixedHeight(24)
+        self.btn_export.setFixedHeight(26)
         self.btn_export.setStyleSheet(
-            "QPushButton { background: #dcfce7; color: #166534; font-size: 10.5px; "
-            "font-weight: bold; border-radius: 4px; border: 1px solid #86efac; }"
-            "QPushButton:hover { background: #bbf7d0; }"
+            "QPushButton { background: #212328; color: #eceef2; font-size: 11px; "
+            "font-weight: 600; border-radius: 4px; border: 1px solid #31343d; }"
+            "QPushButton:hover { background: #2a2d34; border-color: #454954; }"
         )
         self.btn_export.clicked.connect(self._export_json)
         btn_row.addWidget(self.btn_export, 1, 0, 1, 2)
@@ -1315,7 +1284,7 @@ class MainWindow(QMainWindow):
         # Added below the scroll area so render controls remain pinned.
 
         # 4. FFmpeg log
-        grp_log = CollapsibleSection("📝  Log FFmpeg")
+        grp_log = CollapsibleSection("Nhật ký FFmpeg")
         log_lay = QVBoxLayout()
         log_lay.setContentsMargins(4, 4, 4, 4)
         
@@ -1325,14 +1294,15 @@ class MainWindow(QMainWindow):
         self.log_text.setMinimumHeight(80)
         self.log_text.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.log_text.setStyleSheet(
-            "background: #f8fafc; color: #166534; font-family: monospace; font-size: 10px; border-radius: 4px; border: 1px solid #e2e8f0;"
+            "background: #111214; color: #9499a6; font-family: 'IBM Plex Mono', 'Consolas', monospace; "
+            "font-size: 10.5px; border-radius: 4px; border: 1px solid #26282e;"
         )
         log_lay.addWidget(self.log_text)
         
         self.btn_clear_log = QPushButton("Xóa log")
         self.btn_clear_log.setMinimumSize(72, 24)
         self.btn_clear_log.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-        self.btn_clear_log.setStyleSheet("font-size: 10px; padding: 0;")
+        self.btn_clear_log.setStyleSheet("font-size: 10.5px; padding: 0 8px;")
         self.btn_clear_log.clicked.connect(self.log_text.clear)
         log_lay.addWidget(self.btn_clear_log)
         grp_log.body_layout.addLayout(log_lay)
@@ -1361,7 +1331,7 @@ class MainWindow(QMainWindow):
         for label in (min_lbl, max_lbl, zoom_lbl):
             label.setMinimumWidth(56)
             label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            label.setStyleSheet("font-size: 11px; color: #636366; border: none;")
+            label.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
 
         tab_export_scroll.setWidget(tab_export)
         tab_export_page = QWidget()
@@ -1499,6 +1469,7 @@ class MainWindow(QMainWindow):
             ctrl.spn_crop_r.setValue(s.get(f"logo_crop_r_{layer_num}", 0))
             ctrl.set_crop_mode_checked(s.get(f"logo_crop_mode_{layer_num}", False))
             ctrl.spn_speed.setValue(s.get(f"logo_speed_{layer_num}", 100))
+            ctrl.spn_blur.setValue(s.get(f"logo_blur_{layer_num}", 0.0))
             
             ctrl.chk_chroma_enabled.setChecked(s.get(f"logo_chroma_enabled_{layer_num}", False))
             ctrl.spn_chroma_sim.setValue(s.get(f"logo_chroma_sim_{layer_num}", 0.38))
@@ -1541,6 +1512,7 @@ class MainWindow(QMainWindow):
             widget.spn_crop_r.setValue(s.get(f"vlayer_crop_r_{layer_num}", 0))
             widget.set_crop_mode_checked(s.get(f"vlayer_crop_mode_{layer_num}", False))
             widget.spn_speed.setValue(s.get(f"vlayer_speed_{layer_num}", 100))
+            widget.spn_blur.setValue(s.get(f"vlayer_blur_{layer_num}", 0.0))
             
             widget.chk_chroma_enabled.setChecked(s.get(f"vlayer_chroma_enabled_{layer_num}", False))
             widget.spn_chroma_sim.setValue(s.get(f"vlayer_chroma_sim_{layer_num}", 0.38))
@@ -1554,12 +1526,9 @@ class MainWindow(QMainWindow):
             widget.spn_luma_tolerance.setValue(s.get(f"vlayer_luma_tolerance_{layer_num}", 0.05))
             widget.spn_luma_softness.setValue(s.get(f"vlayer_luma_softness_{layer_num}", 0.05))
             widget.luma_params_frame.setVisible(widget.chk_luma_enabled.isChecked())
-            if f"vlayer_color_grade_{layer_num}" in s:
-                widget.color_panel.set_config(s.get(f"vlayer_color_grade_{layer_num}"))
+            widget.color_panel.set_config(s.get(f"vlayer_color_grade_{layer_num}"))
 
             widget._update_speed_visibility()
-
-        self._on_video_layer_changed()
 
         self._on_video_layer_changed()
 
@@ -1711,6 +1680,7 @@ class MainWindow(QMainWindow):
             settings_dict[f"logo_crop_r_{layer_num}"] = cfg_obj.crop_r
             settings_dict[f"logo_crop_mode_{layer_num}"] = ctrl.btn_crop_mode.isChecked()
             settings_dict[f"logo_speed_{layer_num}"] = ctrl.spn_speed.value()
+            settings_dict[f"logo_blur_{layer_num}"] = ctrl.spn_blur.value()
             settings_dict[f"logo_chroma_enabled_{layer_num}"] = ctrl.chk_chroma_enabled.isChecked()
             settings_dict[f"logo_chroma_sim_{layer_num}"] = ctrl.spn_chroma_sim.value()
             settings_dict[f"logo_chroma_blend_{layer_num}"] = ctrl.spn_chroma_blend.value()
@@ -1742,6 +1712,7 @@ class MainWindow(QMainWindow):
             settings_dict[f"vlayer_crop_r_{layer_num}"] = cfg_obj.crop_r
             settings_dict[f"vlayer_crop_mode_{layer_num}"] = widget.btn_crop_mode.isChecked()
             settings_dict[f"vlayer_speed_{layer_num}"] = widget.spn_speed.value()
+            settings_dict[f"vlayer_blur_{layer_num}"] = widget.spn_blur.value()
             settings_dict[f"vlayer_chroma_enabled_{layer_num}"] = widget.chk_chroma_enabled.isChecked()
             settings_dict[f"vlayer_chroma_sim_{layer_num}"] = widget.spn_chroma_sim.value()
             settings_dict[f"vlayer_chroma_blend_{layer_num}"] = widget.spn_chroma_blend.value()
@@ -2186,7 +2157,7 @@ class MainWindow(QMainWindow):
 
         self.btn_render.setEnabled(False)
         self.btn_pause.setEnabled(True)
-        self.btn_pause.setText("⏸  Tạm dừng")
+        self._set_pause_button_paused(False)
         self.btn_stop.setEnabled(True)
         self.progress_bar.setValue(0)
         self.log_text.clear()
@@ -2196,10 +2167,20 @@ class MainWindow(QMainWindow):
 
         self._worker.start()
 
+    def _set_pause_button_paused(self, paused: bool):
+        from ui.icons import get_icon
+        self._render_paused = paused
+        if paused:
+            self.btn_pause.setText("Tiếp tục")
+            self.btn_pause.setIcon(get_icon("play", color="#e5993e", active_color="#f0a850", disabled_color="#525660", size=12))
+        else:
+            self.btn_pause.setText("Tạm dừng")
+            self.btn_pause.setIcon(get_icon("pause", color="#eceef2", active_color="#eceef2", disabled_color="#525660", size=12))
+
     def _toggle_pause_render(self):
         if not self._worker:
             return
-        if self.btn_pause.text().startswith("⏸"):
+        if not getattr(self, "_render_paused", False):
             self._worker.pause()
         else:
             self._worker.resume()
@@ -2212,12 +2193,12 @@ class MainWindow(QMainWindow):
             self.lbl_status.setText("Đang dừng…")
 
     def _on_paused(self):
-        self.btn_pause.setText("▶  Tiếp tục")
+        self._set_pause_button_paused(True)
         self.lbl_status.setText("Đã tạm dừng")
         self._log("--- Render tạm dừng ---")
 
     def _on_resumed(self):
-        self.btn_pause.setText("⏸  Tạm dừng")
+        self._set_pause_button_paused(False)
         self.lbl_status.setText("Đang tiếp tục render…")
         self._log("--- Render tiếp tục ---")
 
@@ -2245,7 +2226,7 @@ class MainWindow(QMainWindow):
     def _on_all_done(self, success: int, errors: int):
         self.btn_render.setEnabled(True)
         self.btn_pause.setEnabled(False)
-        self.btn_pause.setText("⏸  Tạm dừng")
+        self._set_pause_button_paused(False)
         self.btn_stop.setEnabled(False)
         self.progress_bar.setValue(100)
         msg = f"Hoàn thành! {success} video thành công"
@@ -2259,7 +2240,7 @@ class MainWindow(QMainWindow):
     def _on_stopped(self):
         self.btn_render.setEnabled(True)
         self.btn_pause.setEnabled(False)
-        self.btn_pause.setText("⏸  Tạm dừng")
+        self._set_pause_button_paused(False)
         self.btn_stop.setEnabled(False)
         self.lbl_status.setText("Đã dừng")
         self._log("--- Render bị dừng bởi người dùng ---")
@@ -2267,7 +2248,7 @@ class MainWindow(QMainWindow):
     def _on_render_license_expired(self, msg: str):
         self.btn_render.setEnabled(True)
         self.btn_pause.setEnabled(False)
-        self.btn_pause.setText("⏸  Tạm dừng")
+        self._set_pause_button_paused(False)
         self.btn_stop.setEnabled(False)
         self.lbl_status.setText("Tạm dừng render do hết hạn bản quyền")
         self._log("=" * 60)
@@ -2282,7 +2263,7 @@ class MainWindow(QMainWindow):
     def _on_render_quota_exceeded(self, msg: str):
         self.btn_render.setEnabled(True)
         self.btn_pause.setEnabled(False)
-        self.btn_pause.setText("⏸  Tạm dừng")
+        self._set_pause_button_paused(False)
         self.btn_stop.setEnabled(False)
         self.lbl_status.setText("Tạm dừng render do đạt giới hạn gói Free")
         self._log("=" * 60)
@@ -2755,7 +2736,7 @@ class MainWindow(QMainWindow):
     def _on_video_layer_crop_toggled(self, enabled: bool):
         self._sync_layer_crop_toggle(
             self.video_tab_widget, self.video_layer_widgets, self.video_layout_preview,
-            enabled, reset_text="✂  Bật Crop Mode",
+            enabled, reset_text="Bật Crop Mode",
         )
 
     # ---- Logo layer preview slots ----
