@@ -843,14 +843,6 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_save_timer"):
             self._save_timer.start(1000)
 
-    def _on_bg_dim_changed(self, val: float):
-        if hasattr(self, "video_layout_preview") and hasattr(self.video_layout_preview, "set_bg_dim"):
-            self.video_layout_preview.set_bg_dim(val)
-        if hasattr(self, "preview_widget") and hasattr(self.preview_widget, "set_bg_dim"):
-            self.preview_widget.set_bg_dim(val)
-        if hasattr(self, "_save_timer"):
-            self._save_timer.start(1000)
-
     def _on_bg_blur_changed(self, val: float):
         if hasattr(self, "video_layout_preview") and hasattr(self.video_layout_preview, "set_bg_blur"):
             self.video_layout_preview.set_bg_blur(val)
@@ -1273,16 +1265,6 @@ class MainWindow(QMainWindow):
 
         r_lay.addLayout(zoom_row)
 
-        self.spn_bg_dim = QDoubleSpinBox(grp_render)
-        self.spn_bg_dim.setRange(0, 90)
-        self.spn_bg_dim.setProperty("spinDebugName", "export.bg_dim")
-        self.spn_bg_dim.setDecimals(0)
-        self.spn_bg_dim.setValue(0.0)
-        self.spn_bg_dim.setSingleStep(5.0)
-        self.spn_bg_dim.setSuffix(" %")
-        self.spn_bg_dim.setToolTip("Làm tối/mờ nền để phụ đề và layer nổi bật hơn (0% = giữ nguyên)")
-        self.spn_bg_dim.valueChanged.connect(self._on_bg_dim_changed)
-
         self.spn_bg_blur = QDoubleSpinBox(grp_render)
         self.spn_bg_blur.setRange(0.0, 25.0)
         self.spn_bg_blur.setProperty("spinDebugName", "export.bg_blur")
@@ -1304,7 +1286,6 @@ class MainWindow(QMainWindow):
 
         bg_fx_flow = FlowWidget()
         bg_fx_flow.add_field("Thu phóng:", self.spn_bg_zoom, input_width=78)
-        bg_fx_flow.add_field("Làm mờ:", self.spn_bg_dim, input_width=78)
         bg_fx_flow.add_field("Làm nhòe:", self.spn_bg_blur, input_width=78)
         r_lay.addWidget(bg_fx_flow)
         for label in (fps_lbl, concurrent_lbl, speed_lbl, min_lbl, max_lbl, zoom_lbl):
@@ -1543,9 +1524,6 @@ class MainWindow(QMainWindow):
         bg_zoom_val = float(s.get("bg_zoom", 100.0))
         self.spn_bg_zoom.setValue(bg_zoom_val)
         self._on_bg_zoom_changed(bg_zoom_val)
-        bg_dim_val = float(s.get("bg_dim", 0.0))
-        self.spn_bg_dim.setValue(bg_dim_val)
-        self._on_bg_dim_changed(bg_dim_val)
         bg_blur_val = float(s.get("bg_blur", 0.0))
         self.spn_bg_blur.setValue(bg_blur_val)
         self._on_bg_blur_changed(bg_blur_val)
@@ -1723,7 +1701,6 @@ class MainWindow(QMainWindow):
                 "slow_min": self.spn_slow_min.value(),
                 "slow_max": self.spn_slow_max.value(),
                 "bg_zoom": self.spn_bg_zoom.value(),
-                "bg_dim": self.spn_bg_dim.value(),
                 "bg_blur": self.spn_bg_blur.value(),
             },
             "pairs": [
@@ -1788,7 +1765,6 @@ class MainWindow(QMainWindow):
             "slow_min": self.spn_slow_min.value(),
             "slow_max": self.spn_slow_max.value(),
             "bg_zoom": self.spn_bg_zoom.value(),
-            "bg_dim": self.spn_bg_dim.value(),
             "bg_blur": self.spn_bg_blur.value(),
             "codec": CODECS[self.cmb_codec.currentIndex()][1],
             "fps": self.cmb_fps.currentData(),
@@ -1987,7 +1963,6 @@ class MainWindow(QMainWindow):
                 "slow_min": self.spn_slow_min.value(),
                 "slow_max": self.spn_slow_max.value(),
                 "bg_zoom": self.spn_bg_zoom.value(),
-                "bg_dim": self.spn_bg_dim.value(),
                 "bg_blur": self.spn_bg_blur.value(),
             },
             "pairs": matched_pairs,
@@ -2155,7 +2130,6 @@ class MainWindow(QMainWindow):
                 slow_min=self.spn_slow_min.value(),
                 slow_max=self.spn_slow_max.value(),
                 bg_zoom=self.spn_bg_zoom.value(),
-                bg_dim=self.spn_bg_dim.value(),
                 bg_blur=self.spn_bg_blur.value(),
                 codec=codec_val,
                 use_gpu="nvenc" in codec_val,
@@ -2185,7 +2159,6 @@ class MainWindow(QMainWindow):
                 slow_min=self.spn_slow_min.value(),
                 slow_max=self.spn_slow_max.value(),
                 bg_zoom=self.spn_bg_zoom.value(),
-                bg_dim=self.spn_bg_dim.value(),
                 bg_blur=self.spn_bg_blur.value(),
                 codec=codec_val,
                 use_gpu="nvenc" in codec_val,

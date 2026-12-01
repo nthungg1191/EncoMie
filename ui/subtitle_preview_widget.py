@@ -474,7 +474,6 @@ class LiveFramePreview(SubtitlePreviewWidget):
         self.setMouseTracking(True)
         self._frame_img: QImage | None = None
         self._bg_zoom: float = 100.0
-        self._bg_dim: float = 0.0
         self._bg_blur: float = 0.0
         self._bg_blur_cache = None
         self._logo_img: QImage | None = None
@@ -521,11 +520,6 @@ class LiveFramePreview(SubtitlePreviewWidget):
     def set_bg_zoom(self, zoom: float):
         """Set background zoom factor in percent (e.g. 100.0)."""
         self._bg_zoom = float(zoom)
-        self.update()
-
-    def set_bg_dim(self, dim_pct: float):
-        """Set background darkening/dimming in percent (0.0..90.0)."""
-        self._bg_dim = max(0.0, min(95.0, float(dim_pct)))
         self.update()
 
     def set_bg_blur(self, sigma: float):
@@ -1174,11 +1168,6 @@ class LiveFramePreview(SubtitlePreviewWidget):
             p.setClipRect(vx, vy, vw, vh)
             p.drawImage(QRect(draw_x, draw_y, draw_w, draw_h), bg_img)
             p.restore()
-
-        # Apply background dimming overlay (matching FFmpeg drawbox=black@alpha)
-        if self._bg_dim > 0.001:
-            dim_a = max(0, min(255, int(round(255.0 * min(0.95, self._bg_dim / 100.0)))))
-            p.fillRect(vx, vy, vw, vh, QColor(0, 0, 0, dim_a))
 
         # Draw logo layers (using the target resolution's coordinates)
         self._draw_logo(p, vx, vy, vw, vh, scale_factor)

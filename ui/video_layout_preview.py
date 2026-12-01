@@ -82,10 +82,6 @@ class VideoLayoutPreview(QWidget):
         self._bg_zoom = float(zoom)
         self.update()
 
-    def set_bg_dim(self, dim_pct: float):
-        self._bg_dim = max(0.0, min(95.0, float(dim_pct)))
-        self.update()
-
     def set_bg_blur(self, sigma: float):
         self._bg_blur = max(0.0, float(sigma))
         self.update()
@@ -220,11 +216,6 @@ class VideoLayoutPreview(QWidget):
             p.setClipRect(vx, vy, vw, vh)
             p.drawImage(QRect(draw_x, draw_y, draw_w, draw_h), bg_img)
             p.restore()
-
-        bg_dim = float(getattr(self, "_bg_dim", 0.0) or 0.0)
-        if bg_dim > 0.001:
-            dim_a = max(0, min(255, int(round(255.0 * min(0.95, bg_dim / 100.0)))))
-            p.fillRect(vx, vy, vw, vh, QColor(0, 0, 0, dim_a))
         
         # Workspace Border
         p.setPen(QPen(QColor("#26282e"), 1))
