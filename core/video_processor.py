@@ -164,7 +164,6 @@ class RenderConfig:
     slow_min: float = 35.0
     slow_max: float = 45.0
     bg_zoom: float = 100.0
-    bg_dim: float = 0.0
     bg_blur: float = 0.0
     codec: str = "hevc_nvenc"
     resolution: str = "1280x720"
@@ -1066,11 +1065,6 @@ def build_ffmpeg_cmd(
     bg_blur = float(getattr(config, "bg_blur", 0.0) or 0.0)
     if bg_blur > 0.001:
         vf_parts.append(f"gblur=sigma={bg_blur:.2f}:steps=2")
-
-    bg_dim = float(getattr(config, "bg_dim", 0.0) or 0.0)
-    if bg_dim > 0.001:
-        dim_alpha = max(0.0, min(0.95, bg_dim / 100.0))
-        vf_parts.append(f"drawbox=x=0:y=0:w=iw:h=ih:color=black@{dim_alpha:.3f}:t=fill")
 
     if not vf_parts:
         vf_parts.append("null")
