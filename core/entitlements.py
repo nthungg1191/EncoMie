@@ -18,6 +18,7 @@ _FREE_FEATURES: Dict[str, Any] = {
     "max_videos": 50,   # per day
     "max_layers": 2,
     "color_grade": False,
+    "one_word_caption": False,
     "priority_support": False,
 }
 
@@ -28,6 +29,7 @@ class Entitlements:
     max_videos: int = 50  # -1 = unlimited; otherwise a per-day quota
     max_layers: int = 2
     color_grade: bool = False
+    one_word_caption: bool = False
 
     @classmethod
     def from_license(cls, info) -> "Entitlements":
@@ -35,11 +37,18 @@ class Entitlements:
         if info is not None and getattr(info, "is_valid", False):
             feats = getattr(info, "features", None) or {}
         merged = {**_FREE_FEATURES, **feats}
+        color_grade = bool(merged.get("color_grade", False))
+        # Backward-compatible with existing Pro tokens that carry color_grade=True
+        # without an explicit one_word_caption key yet.
+        one_word = bool(
+            feats["one_word_caption"] if "one_word_caption" in feats else color_grade
+        )
         return cls(
             gpu=bool(merged.get("gpu", False)),
             max_videos=int(merged.get("max_videos", 50)),
             max_layers=int(merged.get("max_layers", 2)),
-            color_grade=bool(merged.get("color_grade", False)),
+            color_grade=color_grade,
+            one_word_caption=one_word,
         )
 
 
@@ -65,6 +74,12 @@ def apply_to_render_config(config, info) -> Entitlements:
             cg = getattr(layer, "color_grade", None)
             if cg is not None:
                 cg.enabled = False
+
+    # One-Word Caption gating (Pro) -------------------------------------
+    if not ent.one_word_caption:
+        sub_style = getattr(config, "subtitle_style", None)
+        if sub_style is not None and getattr(sub_style, "one_word_enabled", False):
+            sub_style.one_word_enabled = False
 
     # Layer count gating ----------------------------------------------------
     layers = getattr(config, "layers", None)

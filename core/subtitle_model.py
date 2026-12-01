@@ -58,6 +58,8 @@ class SubtitleStyle:
 
     font_name: str = "Arial"
     font_size: int = 40
+    font_bold: bool = False
+    font_italic: bool = False
 
     # ---- Fill ----
     font_color: str = "#FFFFFF"      # hex RGB
@@ -88,6 +90,13 @@ class SubtitleStyle:
     margin_v: int = 50
     margin_l: int = 20
     margin_r: int = 20
+
+    # ---- One-Word Caption (Pro) ----
+    one_word_enabled: bool = False
+    one_word_max_words: int = 1      # 1, 2, or 3 words per cue
+    one_word_uppercase: bool = True
+    one_word_strip_punct: bool = True
+    one_word_audio_sync: bool = True
 
     @staticmethod
     def from_preset(preset: "SubtitleStyle") -> "SubtitleStyle":

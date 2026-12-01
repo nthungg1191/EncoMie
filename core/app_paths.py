@@ -21,6 +21,59 @@ def app_data_dir() -> Path:
     return base
 
 
+FONT_EXTENSIONS = (".ttf", ".otf", ".ttc")
+
+# Curated open-source (SIL OFL) Reddit Story / One-Word Caption fonts bundled in Asset/Fonts/
+# Tuple: (display_alias, filename, preferred_family_name, tooltip_description)
+BUNDLED_REDDIT_FONTS: tuple[tuple[str, str, str, str], ...] = (
+    ("Font Reddit 1", "FontReddit1_Anton.ttf", "Anton", "Anton — Đậm nén, chuẩn One-Word Caption"),
+    ("Font Reddit 2", "FontReddit2_MontserratBlack.ttf", "Montserrat Black", "Montserrat Black — Siêu dày kiểu Reddit Story / Hormozi"),
+    ("Font Reddit 3", "FontReddit3_BebasNeue.ttf", "Bebas Neue", "Bebas Neue — Cao gọn ALL CAPS kiểu Podcast"),
+    ("Font Reddit 4", "FontReddit4_PoppinsBlack.ttf", "Poppins Black", "Poppins Black — Bo tròn hiện đại, kể chuyện AITA"),
+    ("Font Reddit 5", "FontReddit5_OswaldBold.ttf", "Oswald", "Oswald Bold — Cao đậm sắc nét, hỗ trợ tiếng Việt"),
+    ("Font Reddit 6", "FontReddit6_Bangers.ttf", "Bangers", "Bangers — Phong cách Comic / Meme vui nhộn"),
+)
+
+
+def get_bundled_fonts_dir() -> Path:
+    """Directory of bundled OFL Reddit fonts inside Asset/Fonts."""
+    return get_resource_path("Asset/Fonts")
+
+
+def get_custom_fonts_dir() -> Path:
+    """Directory storing user-imported & synced subtitle fonts (`%APPDATA%\\EncoMie\\fonts`)."""
+    d = app_data_dir() / "fonts"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def ensure_bundled_fonts_synced() -> Path:
+    """Ensure bundled Asset/Fonts/*.ttf are mirrored into custom_fonts_dir so FFmpeg's
+    single `fontsdir=` option can resolve both bundled Reddit fonts and user-imported fonts."""
+    import shutil
+    dst_dir = get_custom_fonts_dir()
+    src_dir = get_bundled_fonts_dir()
+    if src_dir.is_dir():
+        for src in src_dir.iterdir():
+            if src.is_file() and src.suffix.lower() in FONT_EXTENSIONS:
+                dst = dst_dir / src.name
+                try:
+                    if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+                        shutil.copy2(src, dst)
+                except OSError:
+                    pass
+    return dst_dir
+
+
+def list_custom_font_files() -> list[Path]:
+    """Return sorted list of available .ttf/.otf/.ttc font files (bundled + user-imported)."""
+    d = ensure_bundled_fonts_synced()
+    return sorted(
+        p for p in d.iterdir()
+        if p.is_file() and p.suffix.lower() in FONT_EXTENSIONS
+    )
+
+
 def get_resource_path(relative_path: str) -> Path:
     """
     Resolve resource paths safely across:

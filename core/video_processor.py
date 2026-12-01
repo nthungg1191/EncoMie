@@ -164,6 +164,8 @@ class RenderConfig:
     slow_min: float = 35.0
     slow_max: float = 45.0
     bg_zoom: float = 100.0
+    bg_dim: float = 0.0
+    bg_blur: float = 0.0
     codec: str = "hevc_nvenc"
     resolution: str = "1280x720"
     use_gpu: bool = True
@@ -438,12 +440,22 @@ def color_to_ass(hex_color: str, opacity: float = 1.0) -> str:
     a = int((1.0 - opacity) * 255)
     return f"&H{a:02X}{b}{g}{r}"
 
-def convert_srt_to_ass(srt_path: str, ass_path: str, style: SubtitleStyle):
+def convert_srt_to_ass(srt_path: str, ass_path: str, style: SubtitleStyle, audio_path: Optional[str] = None):
     import math
     from core.srt_service import SrtService
     from PyQt6.QtGui import QFont, QFontMetrics
     
     entries = SrtService.parse(srt_path)
+    if entries and getattr(style, "one_word_enabled", False):
+        from core.word_aligner import align_entries_to_words
+        entries = align_entries_to_words(
+            entries,
+            audio_path=audio_path,
+            max_words=getattr(style, "one_word_max_words", 1),
+            uppercase=getattr(style, "one_word_uppercase", True),
+            strip_punct=getattr(style, "one_word_strip_punct", True),
+            audio_sync=getattr(style, "one_word_audio_sync", True),
+        )
     if not entries:
         with open(ass_path, "w", encoding="utf-8") as f:
             f.write("")
@@ -454,6 +466,8 @@ def convert_srt_to_ass(srt_path: str, ass_path: str, style: SubtitleStyle):
 
     font = QFont(style.font_name)
     font.setPixelSize(style.font_size)
+    font.setBold(bool(getattr(style, "font_bold", False)))
+    font.setItalic(bool(getattr(style, "font_italic", False)))
     fm = QFontMetrics(font)
 
     margin_l = style.margin_l
@@ -486,9 +500,11 @@ def convert_srt_to_ass(srt_path: str, ass_path: str, style: SubtitleStyle):
         shadow_val = int(style.shadow_distance)
         shadow_color_ass = color_to_ass(style.shadow_color, style.shadow_opacity)
 
+    bold_flag = -1 if getattr(style, "font_bold", False) else 0
+    italic_flag = -1 if getattr(style, "font_italic", False) else 0
     lines_out.append(
         f"Style: Default,{style.font_name},{style.font_size},{text_color},&H000000FF,{stroke_color},{shadow_color_ass},"
-        f"0,0,0,0,100,100,0,0,1,{outline_val},{shadow_val},7,0,0,0,1"
+        f"{bold_flag},{italic_flag},0,0,100,100,0,0,1,{outline_val},{shadow_val},7,0,0,0,1"
     )
     
     bg_color_ass = color_to_ass(style.bg_color, style.bg_opacity)
@@ -687,7 +703,12 @@ def _shadow_layer_margins(alignment: int, margin_l: int, margin_r: int, margin_v
     return l, r, v
 
 
-def convert_srt_to_ass_simple(srt_path: str, ass_path: str, style: SubtitleStyle) -> None:
+def convert_srt_to_ass_simple(
+    srt_path: str,
+    ass_path: str,
+    style: SubtitleStyle,
+    audio_path: Optional[str] = None,
+) -> None:
     """
     Wrap an SRT into an ASS whose PlayRes is the fixed 1280x720 authoring space,
     with a single Default style derived from `style`. Used for every subtitle
@@ -708,6 +729,16 @@ def convert_srt_to_ass_simple(srt_path: str, ass_path: str, style: SubtitleStyle
     from core.srt_service import SrtService
 
     entries = SrtService.parse(srt_path)
+    if entries and getattr(style, "one_word_enabled", False):
+        from core.word_aligner import align_entries_to_words
+        entries = align_entries_to_words(
+            entries,
+            audio_path=audio_path,
+            max_words=getattr(style, "one_word_max_words", 1),
+            uppercase=getattr(style, "one_word_uppercase", True),
+            strip_punct=getattr(style, "one_word_strip_punct", True),
+            audio_sync=getattr(style, "one_word_audio_sync", True),
+        )
 
     primary = color_to_ass(style.font_color, 1.0)
     outline_col = color_to_ass(style.stroke_color, 1.0)
@@ -735,6 +766,8 @@ def convert_srt_to_ass_simple(srt_path: str, ass_path: str, style: SubtitleStyle
     margin_r = style.margin_r + style.bg_padding_x
     margin_v = style.margin_v + style.bg_padding_y
 
+    bold_flag = -1 if getattr(style, "font_bold", False) else 0
+    italic_flag = -1 if getattr(style, "font_italic", False) else 0
     lines = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -748,7 +781,7 @@ def convert_srt_to_ass_simple(srt_path: str, ass_path: str, style: SubtitleStyle
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding",
         f"Style: Default,{style.font_name},{style.font_size},{primary},&H000000FF,{outline_col},{back_col},"
-        f"0,0,0,0,100,100,0,0,{border_style},{outline_w},{shadow_val},{alignment},"
+        f"{bold_flag},{italic_flag},0,0,100,100,0,0,{border_style},{outline_w},{shadow_val},{alignment},"
         f"{margin_l},{margin_r},{margin_v},1",
     ]
 
@@ -761,7 +794,7 @@ def convert_srt_to_ass_simple(srt_path: str, ass_path: str, style: SubtitleStyle
         sh_l, sh_r, sh_v = _shadow_layer_margins(alignment, margin_l, margin_r, margin_v, dx, dy)
         lines.append(
             f"Style: ShadowFX,{style.font_name},{style.font_size},{shadow_col},&H000000FF,&H00000000,&H00000000,"
-            f"0,0,0,0,100,100,0,0,1,0,0,{alignment},{sh_l},{sh_r},{sh_v},1"
+            f"{bold_flag},{italic_flag},0,0,100,100,0,0,1,0,0,{alignment},{sh_l},{sh_r},{sh_v},1"
         )
         if style.shadow_blur > 0:
             blur_tag = f"{{\\blur{style.shadow_blur:.2f}}}"
@@ -784,15 +817,30 @@ def convert_srt_to_ass_simple(srt_path: str, ass_path: str, style: SubtitleStyle
         f.write("\n".join(lines))
 
 
+def _escape_ffmpeg_filter_path(path: str) -> str:
+    """Escape a filesystem path for FFmpeg single-quoted filter options."""
+    return str(path).replace("\\", "/").replace(":", "\\:").replace("'", "'\\\\\\''")
+
+
 def _build_subtitle_filter(srt_path: str, style: SubtitleStyle, video_w: int = 1280, video_h: int = 720) -> str:
     # video_w/video_h are kept for call-site compatibility but no longer used:
     # subtitles are always authored in the fixed SUB_REF_W x SUB_REF_H space.
     if not srt_path or not os.path.exists(srt_path):
         return ""
 
+    from core.app_paths import get_custom_fonts_dir, list_custom_font_files
+
+    fontsdir_opt = ""
+    try:
+        if list_custom_font_files():
+            fdir = _escape_ffmpeg_filter_path(str(get_custom_fonts_dir()))
+            fontsdir_opt = f":fontsdir='{fdir}'"
+    except Exception:
+        fontsdir_opt = ""
+
     if srt_path.lower().endswith(".ass"):
-        safe = srt_path.replace("\\", "/").replace(":", "\\:")
-        return f"subtitles='{safe}'"
+        safe = _escape_ffmpeg_filter_path(srt_path)
+        return f"subtitles='{safe}'{fontsdir_opt}"
 
     # Convert the SRT to an ASS pinned to 1280x720 so the rendered subtitle
     # matches the Edit Sub preview instead of coming out ~2.5x too large.
@@ -804,8 +852,8 @@ def _build_subtitle_filter(srt_path: str, style: SubtitleStyle, video_w: int = 1
         _dbg(f"[subtitle] SRT->ASS conversion failed ({exc}); using raw SRT")
         target = srt_path
 
-    safe = target.replace("\\", "/").replace(":", "\\:")
-    return f"subtitles='{safe}'"
+    safe = _escape_ffmpeg_filter_path(target)
+    return f"subtitles='{safe}'{fontsdir_opt}"
 
 
 # ---------------------------------------------------------------------------
@@ -1014,6 +1062,15 @@ def build_ffmpeg_cmd(
             f"crop=w='min(iw,{w})':h='min(ih,{h})':x='(iw-out_w)/2':y='(ih-out_h)/2'",
             f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
         ])
+
+    bg_blur = float(getattr(config, "bg_blur", 0.0) or 0.0)
+    if bg_blur > 0.001:
+        vf_parts.append(f"gblur=sigma={bg_blur:.2f}:steps=2")
+
+    bg_dim = float(getattr(config, "bg_dim", 0.0) or 0.0)
+    if bg_dim > 0.001:
+        dim_alpha = max(0.0, min(0.95, bg_dim / 100.0))
+        vf_parts.append(f"drawbox=x=0:y=0:w=iw:h=ih:color=black@{dim_alpha:.3f}:t=fill")
 
     if not vf_parts:
         vf_parts.append("null")
@@ -1314,14 +1371,36 @@ def render_pair(
         temp_dir = project_root / ".temp_srt"
         temp_dir.mkdir(exist_ok=True)
         
-        # Only use the ASS vector drawing generator if background is enabled and radius > 0
-        if config.subtitle_style and config.subtitle_style.bg_enabled and config.subtitle_style.bg_corner_radius > 0:
+        _use_rounded_ass = bool(
+            config.subtitle_style
+            and config.subtitle_style.bg_enabled
+            and config.subtitle_style.bg_corner_radius > 0
+        )
+        _use_one_word = bool(
+            config.subtitle_style
+            and getattr(config.subtitle_style, "one_word_enabled", False)
+        )
+        if _use_rounded_ass or _use_one_word:
+            if _use_one_word:
+                _progress(10, f"[{pair.index}] Đang đồng bộ phụ đề từng từ theo sóng âm...")
             temp_srt_path = str(temp_dir / f"temp_{pair.index}.ass")
             try:
-                convert_srt_to_ass(pair.srt_path, temp_srt_path, config.subtitle_style)
+                if _use_rounded_ass:
+                    convert_srt_to_ass(
+                        pair.srt_path,
+                        temp_srt_path,
+                        config.subtitle_style,
+                        audio_path=pair.audio_path,
+                    )
+                else:
+                    convert_srt_to_ass_simple(
+                        pair.srt_path,
+                        temp_srt_path,
+                        config.subtitle_style,
+                        audio_path=pair.audio_path,
+                    )
             except Exception as e:
                 _log(f"Warning: Failed to convert srt to ass: {e}")
-                # Fallback to copy srt
                 import shutil
                 temp_srt_path = str(temp_dir / f"temp_{pair.index}.srt")
                 shutil.copy2(pair.srt_path, temp_srt_path)
