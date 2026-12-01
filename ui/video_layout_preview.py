@@ -47,6 +47,14 @@ class VideoLayoutPreview(QWidget):
         self._layer_rects = {} # index -> QRect (local coordinates of layer rect)
         self._uncropped_layer_rects = {} # index -> QRect (local coordinates of uncropped layer rect)
         self._crop_rect = QRect() # local coordinates of crop box
+        self._show_guides = True
+
+    def set_show_guides(self, show: bool):
+        """Show or hide layer borders, labels, and resize handles (hidden on Export tab)."""
+        show = bool(show)
+        if self._show_guides != show:
+            self._show_guides = show
+            self.update()
 
     def set_eyedropper_active(self, enabled: bool):
         self._eyedropper_active = enabled
@@ -72,6 +80,14 @@ class VideoLayoutPreview(QWidget):
 
     def set_bg_zoom(self, zoom: float):
         self._bg_zoom = float(zoom)
+        self.update()
+
+    def set_bg_dim(self, dim_pct: float):
+        self._bg_dim = max(0.0, min(95.0, float(dim_pct)))
+        self.update()
+
+    def set_bg_blur(self, sigma: float):
+        self._bg_blur = max(0.0, float(sigma))
         self.update()
 
     def set_layer_image(self, index: int, img: QImage | None):
@@ -166,6 +182,8 @@ class VideoLayoutPreview(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         cw = self.width()
         ch = self.height()
 
@@ -177,8 +195,21 @@ class VideoLayoutPreview(QWidget):
         self._ws_x, self._ws_y, self._ws_w_rendered, self._ws_h_rendered = vx, vy, vw, vh
         p.fillRect(vx, vy, vw, vh, QColor("#18191c"))
         if self._bg_image and not self._bg_image.isNull():
-            img_w = self._bg_image.width()
-            img_h = self._bg_image.height()
+            bg_img = self._bg_image
+            img_w = bg_img.width()
+            img_h = bg_img.height()
+            bg_blur = float(getattr(self, "_bg_blur", 0.0) or 0.0)
+            if bg_blur > 0.001 and img_w > 0:
+                eff_sigma = max(0.2, bg_blur * (img_w / 1280.0)) if img_w < 1280 else bg_blur
+                ck = (bg_img.cacheKey(), round(eff_sigma, 2))
+                cache = getattr(self, "_bg_blur_cache", None)
+                if cache and cache[0] == ck:
+                    bg_img = cache[1]
+                else:
+                    from ui.layer_canvas_utils import apply_blur
+                    bg_img = apply_blur(bg_img, eff_sigma)
+                    self._bg_blur_cache = (ck, bg_img)
+
             img_scale = min(vw / float(img_w), vh / float(img_h)) if img_w > 0 and img_h > 0 else 1.0
             zoom = getattr(self, "_bg_zoom", 100.0) / 100.0
             draw_w = int(img_w * img_scale * zoom)
@@ -187,8 +218,13 @@ class VideoLayoutPreview(QWidget):
             draw_y = vy + (vh - draw_h) // 2
             p.save()
             p.setClipRect(vx, vy, vw, vh)
-            p.drawImage(QRect(draw_x, draw_y, draw_w, draw_h), self._bg_image)
+            p.drawImage(QRect(draw_x, draw_y, draw_w, draw_h), bg_img)
             p.restore()
+
+        bg_dim = float(getattr(self, "_bg_dim", 0.0) or 0.0)
+        if bg_dim > 0.001:
+            dim_a = max(0, min(255, int(round(255.0 * min(0.95, bg_dim / 100.0)))))
+            p.fillRect(vx, vy, vw, vh, QColor(0, 0, 0, dim_a))
         
         # Workspace Border
         p.setPen(QPen(QColor("#26282e"), 1))
@@ -308,31 +344,31 @@ class VideoLayoutPreview(QWidget):
                 source_rect = QRect(src_l, src_t, lw - src_l - src_r, lh - src_t - src_b)
                 p.drawImage(cropped_rect, layer_img, source_rect)
                 p.restore()
-                # Semi-transparent overlay to indicate selected layer status
-                p.setBrush(QBrush(QColor(bg_color.red(), bg_color.green(), bg_color.blue(), 25 if i == self._selected_index else 0)))
+                p.setBrush(Qt.BrushStyle.NoBrush)
             else:
                 c = QColor(bg_color.red(), bg_color.green(), bg_color.blue(), int(60 * layer_opacity))
                 p.setBrush(QBrush(c))
 
-            # Draw cropped boundaries (solid fill + thick border)
-            p.setPen(QPen(border_color, 2 if i == self._selected_index else 1))
-            # Selected layer gets a dashed border to stand out
-            if i == self._selected_index:
-                p.setPen(QPen(border_color, 2, Qt.PenStyle.DashLine))
-            p.drawRoundedRect(cropped_rect, radius, radius)
+            show_guides = getattr(self, "_show_guides", True)
+            if show_guides or self._is_crop_mode or not layer_img:
+                # Draw cropped boundaries (dashed border for selected layer)
+                p.setPen(QPen(border_color, 2 if i == self._selected_index else 1))
+                if i == self._selected_index:
+                    p.setPen(QPen(border_color, 2, Qt.PenStyle.DashLine))
+                p.drawRoundedRect(cropped_rect, radius, radius)
 
-            # Text indicator
-            if not layer_img or i == self._selected_index:
-                p.setPen(QPen(QColor("#000000")))
-                p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-                p.drawText(cropped_rect.translated(1, 1), Qt.AlignmentFlag.AlignCenter, name)
-                p.setPen(QPen(QColor("#FFFFFF")))
-                p.drawText(cropped_rect, Qt.AlignmentFlag.AlignCenter, name)
+                # Text indicator
+                if not layer_img or i == self._selected_index:
+                    p.setPen(QPen(QColor("#000000")))
+                    p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+                    p.drawText(cropped_rect.translated(1, 1), Qt.AlignmentFlag.AlignCenter, name)
+                    p.setPen(QPen(QColor("#FFFFFF")))
+                    p.drawText(cropped_rect, Qt.AlignmentFlag.AlignCenter, name)
             p.restore()
 
         # Draw handles for the selected layer (8 handles in Layout Mode)
         active_rect = self._layer_rects.get(self._selected_index)
-        if active_rect and not active_rect.isEmpty() and not self._is_crop_mode:
+        if getattr(self, "_show_guides", True) and active_rect and not active_rect.isEmpty() and not self._is_crop_mode:
             p.save()
             border_color = colors[self._selected_index][1]
             p.setBrush(QBrush(border_color))

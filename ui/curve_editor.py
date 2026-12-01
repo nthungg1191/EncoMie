@@ -65,9 +65,13 @@ class CurveEditor(QWidget):
             self.update()
 
     def set_histogram_image(self, img):
-        """Compute luma + per-channel histograms from a preview frame."""
+        """Compute luma + per-channel histograms from a preview frame (cached by cacheKey)."""
+        new_key = img.cacheKey() if (isinstance(img, QImage) and not img.isNull()) else None
+        if getattr(self, "_hist_cache_key", object()) == new_key:
+            return
+        self._hist_cache_key = new_key
         self._hist = {}
-        if isinstance(img, QImage) and not img.isNull():
+        if new_key is not None:
             small = img.scaled(QSize(160, 160), Qt.AspectRatioMode.KeepAspectRatio,
                                Qt.TransformationMode.FastTransformation).convertToFormat(
                 QImage.Format.Format_ARGB32)

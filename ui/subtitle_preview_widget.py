@@ -39,7 +39,7 @@ import math
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-    QLabel, QComboBox, QSpinBox, QDoubleSpinBox,
+    QLabel, QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox,
     QPushButton, QFrame, QSizePolicy,
     QLineEdit, QSlider, QDialog, QScrollArea, QLayout,
 )
@@ -47,7 +47,7 @@ from PyQt6.QtCore import Qt, QRect, QSize, pyqtSignal, QPoint
 from PyQt6.QtGui import (
     QPainter, QColor, QFont, QPen, QBrush,
     QPainterPath, QImage, QPixmap,
-    QMouseEvent, QRadialGradient,
+    QMouseEvent,
 )
 from ui.flow_layout import FlowWidget
 
@@ -234,7 +234,9 @@ class SubtitlePreviewWidget(QWidget):
                                fm):
         """Draw text lines with stroke (outline) then fill, supporting alignment & shadows."""
         font = QFont(style.font_name)
-        font.setPixelSize(style.font_size)
+        font.setPixelSize(max(6, int(style.font_size)))
+        font.setBold(bool(getattr(style, "font_bold", False)))
+        font.setItalic(bool(getattr(style, "font_italic", False)))
         p.setFont(font)
 
         line_h = fm.height()
@@ -317,55 +319,61 @@ class SubtitlePreviewWidget(QWidget):
     # ------------------------------------------------------------------
 
     def _paint_subtitle(self, p: QPainter, cw: int, ch: int, video_w: int = 1280, video_h: int = 720):
-        # Scale coordinates relative to the reference height to ensure a 1:1 match with target resolution.
-        scale = ch / float(video_h) if video_h > 0 else ch / 720.0
-        if scale <= 0:
-            scale = 1.0
+        """Render subtitles at exact logical target resolution (video_w x video_h)
+        and scale smoothly onto (cw x ch) so font size, stroke width, padding, and
+        line wrapping match export proportions without small-canvas rounding drift."""
+        ref_w = float(video_w) if video_w > 0 else 1280.0
+        ref_h = float(video_h) if video_h > 0 else 720.0
+        scale_x = cw / ref_w if ref_w > 0 else 1.0
+        scale_y = ch / ref_h if ref_h > 0 else 1.0
+        if scale_x <= 0 or scale_y <= 0:
+            return
 
-        # Create scaled style clone specifically for QPainter drawing in preview
-        style = SubtitleStylePreset(
-            name=self._style.name,
-            font_name=self._style.font_name,
-            font_size=max(6, int(self._style.font_size * scale)),
-            font_color=self._style.font_color,
-            stroke_color=self._style.stroke_color,
-            stroke_width=self._style.stroke_width * scale,
-            stroke_enabled=self._style.stroke_enabled,
-            bg_color=self._style.bg_color,
-            bg_opacity=self._style.bg_opacity,
-            bg_padding_x=max(0, int(self._style.bg_padding_x * scale)),
-            bg_padding_y=max(0, int(self._style.bg_padding_y * scale)),
-            bg_corner_radius=max(0, int(self._style.bg_corner_radius * scale)),
-            bg_enabled=self._style.bg_enabled,
-            shadow_color=self._style.shadow_color,
-            shadow_opacity=self._style.shadow_opacity,
-            shadow_angle=self._style.shadow_angle,
-            shadow_distance=self._style.shadow_distance * scale,
-            shadow_blur=self._style.shadow_blur * scale,
-            shadow_enabled=self._style.shadow_enabled,
-            alignment=self._style.alignment,
-            margin_v=max(0, int(self._style.margin_v * scale)),
-            margin_l=max(0, int(self._style.margin_l * scale)),
-            margin_r=max(0, int(self._style.margin_r * scale)),
-        )
-
+        style = self._style
         margin_l = style.margin_l
         margin_r = style.margin_r
         margin_v = style.margin_v
 
+        p.save()
+        p.setClipRect(0, 0, cw, ch)
+        p.scale(scale_x, scale_y)
+
         font = QFont(style.font_name)
-        font.setPixelSize(style.font_size)
+        font.setPixelSize(max(6, int(style.font_size)))
+        font.setBold(bool(getattr(style, "font_bold", False)))
+        font.setItalic(bool(getattr(style, "font_italic", False)))
         p.setFont(font)
         fm = p.fontMetrics()
 
-        # Show first SRT entry if loaded, otherwise sample text
-        if self._entries:
-            raw_text = self._entries[0].text
+        # Show live playback override text if playing 60s preview;
+        # otherwise show first SRT entry (or formatted first N words in One-Word mode).
+        override_text = getattr(self, "_override_text", None)
+        if override_text is not None:
+            raw_text = override_text
+            if not raw_text:
+                p.restore()
+                return
         else:
-            raw_text = self._sample_text
+            if self._entries:
+                raw_text = self._entries[0].text
+            else:
+                raw_text = self._sample_text
+            if getattr(style, "one_word_enabled", False):
+                from core.word_aligner import format_caption_text, tokenize_entry
+                toks = tokenize_entry(raw_text)
+                max_w = max(1, min(3, int(getattr(style, "one_word_max_words", 1))))
+                sample_chunk = " ".join(toks[:max_w]) if toks else raw_text
+                raw_text = format_caption_text(
+                    sample_chunk,
+                    uppercase=bool(getattr(style, "one_word_uppercase", True)),
+                    strip_punct=bool(getattr(style, "one_word_strip_punct", True)),
+                )
+                if not raw_text:
+                    p.restore()
+                    return
 
-        # Compute max text width allowed inside the canvas
-        max_allowed_w = cw - margin_l - margin_r - 2 * style.bg_padding_x
+        # Compute max text width allowed inside the logical video canvas
+        max_allowed_w = max(20, int(ref_w) - margin_l - margin_r - 2 * style.bg_padding_x)
         lines = self._wrap_line_text(raw_text, fm, max_allowed_w)
 
         max_lw = max(fm.horizontalAdvance(ln) for ln in lines) if lines else 0
@@ -393,7 +401,7 @@ class SubtitlePreviewWidget(QWidget):
         h_a, v_a = align_map.get(style.alignment, (0.5, 1.0))
 
         bx, by = self._anchor_to_pos(
-            cw, ch, inner_rect.width(), inner_rect.height(),
+            int(ref_w), int(ref_h), inner_rect.width(), inner_rect.height(),
             h_a, v_a, margin_l, margin_r, margin_v,
         )
 
@@ -415,6 +423,7 @@ class SubtitlePreviewWidget(QWidget):
         txt_x = float(inner_rect.x() + style.bg_padding_x)
         txt_y = float(inner_rect.y() + style.bg_padding_y + fm.ascent())
         self._draw_text_with_stroke(p, lines, txt_x, txt_y, txt_w, h_a, style, fm)
+        p.restore()
 
     # ------------------------------------------------------------------
     # Main paint
@@ -423,6 +432,8 @@ class SubtitlePreviewWidget(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         cw = self.width()
         ch = self.height()
         p.fillRect(0, 0, cw, ch, QColor(C_PREVIEW_BG))
@@ -463,6 +474,9 @@ class LiveFramePreview(SubtitlePreviewWidget):
         self.setMouseTracking(True)
         self._frame_img: QImage | None = None
         self._bg_zoom: float = 100.0
+        self._bg_dim: float = 0.0
+        self._bg_blur: float = 0.0
+        self._bg_blur_cache = None
         self._logo_img: QImage | None = None
         self._logo_path: str | None = None
         self._logo_position: int = 0
@@ -473,6 +487,8 @@ class LiveFramePreview(SubtitlePreviewWidget):
         
         self._selected_index = 1
         self._is_crop_mode = False
+        self._show_guides = True
+        self._override_text: str | None = None
         self._active_drag = None
         self._resize_handle = None
         self._crop_handle = None
@@ -505,6 +521,16 @@ class LiveFramePreview(SubtitlePreviewWidget):
     def set_bg_zoom(self, zoom: float):
         """Set background zoom factor in percent (e.g. 100.0)."""
         self._bg_zoom = float(zoom)
+        self.update()
+
+    def set_bg_dim(self, dim_pct: float):
+        """Set background darkening/dimming in percent (0.0..90.0)."""
+        self._bg_dim = max(0.0, min(95.0, float(dim_pct)))
+        self.update()
+
+    def set_bg_blur(self, sigma: float):
+        """Set background Gaussian blur sigma (0.0..25.0)."""
+        self._bg_blur = max(0.0, float(sigma))
         self.update()
 
     def set_logo(self, logo_path: str | None, position: int, size: int, opacity: float):
@@ -543,6 +569,20 @@ class LiveFramePreview(SubtitlePreviewWidget):
         self._is_crop_mode = enabled
         self._active_drag = None
         self.update()
+
+    def set_show_guides(self, show: bool):
+        """Show or hide layer borders, labels, and resize handles (hidden on Export tab)."""
+        show = bool(show)
+        if self._show_guides != show:
+            self._show_guides = show
+            self.update()
+
+    def set_override_text(self, text: str | None):
+        """Override displayed subtitle text during real-time 60s preview playback.
+        Pass None to return to normal static preview; pass '' during speech pauses."""
+        if self._override_text != text:
+            self._override_text = text
+            self.update()
 
     def _get_layer_rect(self, index: int, vx: int, vy: int, vw: int, vh: int) -> QRect:
         cfg = self._logo_layers[index - 1] if 1 <= index <= len(self._logo_layers) else None
@@ -809,6 +849,9 @@ class LiveFramePreview(SubtitlePreviewWidget):
         ws_dx = int(dx / scale_x)
         ws_dy = int(dy / scale_y)
 
+        if self._selected_index is None or not (1 <= self._selected_index <= len(self._logo_layers)):
+            return
+
         # 1. Moving layer position
         if self._active_drag == 'move':
             cfg = self._logo_layers[self._selected_index - 1]
@@ -824,26 +867,30 @@ class LiveFramePreview(SubtitlePreviewWidget):
             elif cfg.position == 3:  # TL
                 cfg.margin_l = max(0, self._start_margin_l + ws_dx)
                 cfg.margin_t = max(0, self._start_margin_t + ws_dy)
-            else:  # Center (4)
-                cfg.margin_l = max(0, self._start_margin_l + ws_dx)
-                cfg.margin_r = max(0, self._start_margin_r - ws_dx)
-                cfg.margin_t = max(0, self._start_margin_t + ws_dy)
-                cfg.margin_b = max(0, self._start_margin_b - ws_dy)
+            else:  # Center (4) — 1:1 cursor tracking since _get_layer_rect uses (ml - mr) // 2
+                net_x = (self._start_margin_l - self._start_margin_r) + 2 * ws_dx
+                net_y = (self._start_margin_t - self._start_margin_b) + 2 * ws_dy
+                cfg.margin_l = max(0, net_x)
+                cfg.margin_r = max(0, -net_x)
+                cfg.margin_t = max(0, net_y)
+                cfg.margin_b = max(0, -net_y)
 
             self.layerMoved.emit(self._selected_index, cfg.margin_t, cfg.margin_b, cfg.margin_l, cfg.margin_r)
             self.update()
 
-        # 2. Resizing layer
+        # 2. Resizing layer (scale ws_dx/ws_dy into 10..150% range matching spn_size)
         elif self._active_drag == 'resize':
             cfg = self._logo_layers[self._selected_index - 1]
+            pct_dx = int(round(ws_dx * 100.0 / max(1.0, float(self._ws_w))))
+            pct_dy = int(round(ws_dy * 100.0 / max(1.0, float(self._ws_h))))
             if self._resize_handle in ('se', 'ne', 'e'):
-                new_size = max(20, min(500, self._start_size + ws_dx))
+                new_size = max(10, min(150, self._start_size + pct_dx))
             elif self._resize_handle in ('sw', 'nw', 'w'):
-                new_size = max(20, min(500, self._start_size - ws_dx))
+                new_size = max(10, min(150, self._start_size - pct_dx))
             elif self._resize_handle == 's':
-                new_size = max(20, min(500, self._start_size + ws_dy))
+                new_size = max(10, min(150, self._start_size + pct_dy))
             else: # 'n'
-                new_size = max(20, min(500, self._start_size - ws_dy))
+                new_size = max(10, min(150, self._start_size - pct_dy))
                 
             cfg.size = new_size
             self.layerResized.emit(self._selected_index, new_size)
@@ -952,12 +999,11 @@ class LiveFramePreview(SubtitlePreviewWidget):
             if idx > len(self._logo_layers):
                 continue
             layer = self._logo_layers[idx - 1]
-            if not layer.enabled or not layer.path:
+            if not layer.enabled:
                 continue
                 
-            orig_img = self._logo_images.get(layer.path)
-            if not orig_img or orig_img.isNull():
-                continue
+            orig_img = self._logo_images.get(layer.path) if layer.path else None
+            has_img = bool(orig_img and not orig_img.isNull())
                 
             rect = self._get_layer_rect(idx, vx, vy, vw, vh)
             if rect.isEmpty():
@@ -980,8 +1026,8 @@ class LiveFramePreview(SubtitlePreviewWidget):
             cropped_rect = QRect(
                 rect.left() + rl,
                 rect.top() + rt,
-                rect.width() - rl - rr,
-                rect.height() - rt - rb
+                max(10, rect.width() - rl - rr),
+                max(10, rect.height() - rt - rb)
             )
             
             self._uncropped_layer_rects[idx] = rect
@@ -993,30 +1039,35 @@ class LiveFramePreview(SubtitlePreviewWidget):
                 p.setBrush(QBrush(QColor(bg_color.red(), bg_color.green(), bg_color.blue(), 15)))
                 p.drawRect(rect)
                 
-            img = self._get_processed_logo(idx, orig_img, layer)
-            if img and not img.isNull():
-                p.save()
-                p.setOpacity(layer.opacity)
-                p.drawImage(cropped_rect, img)
-                p.restore()
-                
+            if has_img:
+                img = self._get_processed_logo(idx, orig_img, layer)
+                if img and not img.isNull():
+                    p.save()
+                    p.setOpacity(layer.opacity)
+                    p.drawImage(cropped_rect, img)
+                    p.restore()
+            else:
+                p.fillRect(
+                    cropped_rect,
+                    QColor(bg_color.red(), bg_color.green(), bg_color.blue(), int(60 * layer.opacity)),
+                )
+            
+            if self._show_guides or self._is_crop_mode or not has_img:
+                p.setPen(QPen(border_color, 2 if idx == self._selected_index else 1))
                 if idx == self._selected_index:
-                    p.fillRect(cropped_rect, QColor(bg_color.red(), bg_color.green(), bg_color.blue(), 25))
-            
-            p.setPen(QPen(border_color, 2 if idx == self._selected_index else 1))
-            if idx == self._selected_index:
-                p.setPen(QPen(border_color, 2, Qt.PenStyle.DashLine))
-            p.drawRect(cropped_rect)
-            
-            p.setPen(QPen(QColor("#000000")))
-            p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-            p.drawText(cropped_rect.translated(1, 1), Qt.AlignmentFlag.AlignCenter, name)
-            p.setPen(QPen(QColor("#FFFFFF")))
-            p.drawText(cropped_rect, Qt.AlignmentFlag.AlignCenter, name)
+                    p.setPen(QPen(border_color, 2, Qt.PenStyle.DashLine))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(cropped_rect)
+                
+                p.setPen(QPen(QColor("#000000")))
+                p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+                p.drawText(cropped_rect.translated(1, 1), Qt.AlignmentFlag.AlignCenter, name)
+                p.setPen(QPen(QColor("#FFFFFF")))
+                p.drawText(cropped_rect, Qt.AlignmentFlag.AlignCenter, name)
             p.restore()
             
         active_rect = self._layer_rects.get(self._selected_index)
-        if active_rect and not active_rect.isEmpty() and not self._is_crop_mode:
+        if self._show_guides and active_rect and not active_rect.isEmpty() and not self._is_crop_mode:
             p.save()
             border_color = colors[self._selected_index][1]
             p.setBrush(QBrush(border_color))
@@ -1072,6 +1123,8 @@ class LiveFramePreview(SubtitlePreviewWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         cw = self.width()
         ch = self.height()
 
@@ -1097,8 +1150,19 @@ class LiveFramePreview(SubtitlePreviewWidget):
 
         # Draw frame image letterboxed/pillarboxed inside the target workspace if available
         if self._frame_img and not self._frame_img.isNull():
-            img_w = self._frame_img.width()
-            img_h = self._frame_img.height()
+            bg_img = self._frame_img
+            img_w = bg_img.width()
+            img_h = bg_img.height()
+            if self._bg_blur > 0.001 and img_w > 0:
+                eff_sigma = max(0.2, self._bg_blur * (img_w / float(target_w))) if img_w < target_w else self._bg_blur
+                ck = (bg_img.cacheKey(), round(eff_sigma, 2))
+                if self._bg_blur_cache and self._bg_blur_cache[0] == ck:
+                    bg_img = self._bg_blur_cache[1]
+                else:
+                    from ui.layer_canvas_utils import apply_blur
+                    bg_img = apply_blur(bg_img, eff_sigma)
+                    self._bg_blur_cache = (ck, bg_img)
+
             img_scale = min(vw / float(img_w), vh / float(img_h)) if img_w > 0 and img_h > 0 else 1.0
             zoom = getattr(self, "_bg_zoom", 100.0) / 100.0
             draw_w = int(img_w * img_scale * zoom)
@@ -1108,18 +1172,13 @@ class LiveFramePreview(SubtitlePreviewWidget):
 
             p.save()
             p.setClipRect(vx, vy, vw, vh)
-            p.drawImage(QRect(draw_x, draw_y, draw_w, draw_h), self._frame_img)
+            p.drawImage(QRect(draw_x, draw_y, draw_w, draw_h), bg_img)
             p.restore()
 
-        # Vignette overlay (optional, only within workspace)
-        vignette = QRadialGradient(cw / 2, ch / 2, max(cw, ch) * 0.7)
-        vignette.setColorAt(0.0, QColor(0, 0, 0, 0))
-        vignette.setColorAt(1.0, QColor(0, 0, 0, 60))
-        
-        p.save()
-        p.setClipRect(vx, vy, vw, vh)
-        p.fillRect(vx, vy, vw, vh, vignette)
-        p.restore()
+        # Apply background dimming overlay (matching FFmpeg drawbox=black@alpha)
+        if self._bg_dim > 0.001:
+            dim_a = max(0, min(255, int(round(255.0 * min(0.95, self._bg_dim / 100.0)))))
+            p.fillRect(vx, vy, vw, vh, QColor(0, 0, 0, dim_a))
 
         # Draw logo layers (using the target resolution's coordinates)
         self._draw_logo(p, vx, vy, vw, vh, scale_factor)
@@ -1223,10 +1282,13 @@ class SubtitleStyleEditor(QWidget):
     style_changed = pyqtSignal(object)
 
     FONTS = [
-        "Arial", "Roboto", "Montserrat", "Open Sans", "Inter",
-        "Be Vietnam Pro", "Noto Sans", "Helvetica", "Calibri",
-        "Impact", "Lexend", "Oswald", "Quicksand", "Segoe UI",
-        "Verdana", "Tahoma", "Georgia", "Times New Roman",
+        "Arial", "Arial Black", "Impact", "Montserrat", "Roboto",
+        "Be Vietnam Pro", "Inter", "Poppins", "Oswald", "Bebas Neue",
+        "Anton", "Bangers", "Lexend", "Nunito", "Open Sans", "Lato",
+        "Quicksand", "Bahnschrift", "Franklin Gothic Heavy", "Segoe UI",
+        "Segoe UI Black", "Trebuchet MS", "Verdana", "Tahoma", "Calibri",
+        "Cambria", "Georgia", "Times New Roman", "Comic Sans MS", "Consolas",
+        "Noto Sans", "Noto Sans KR", "Malgun Gothic", "Yu Gothic", "Helvetica",
     ]
 
     PRESETS_BUILTIN = {
@@ -1269,17 +1331,93 @@ class SubtitleStyleEditor(QWidget):
         super().__init__(parent)
         self._preset_name = "Classic"
         self._presets = {}  # user-saved presets
+        self._one_word_locked = True  # unlocked when Pro license is confirmed
+        self._pending_one_word_enabled = False
         self._build_ui()
+
+    def set_one_word_locked(self, locked: bool):
+        """Lock/unlock One-Word Caption controls based on Pro entitlement."""
+        self._one_word_locked = bool(locked)
+        if not hasattr(self, "_sw_one_word"):
+            return
+        if self._one_word_locked:
+            self._sw_one_word.setChecked(False)
+            self._sw_one_word.setEnabled(False)
+            self._btn_one_word_preset.setEnabled(False)
+            self._one_word_body.setVisible(False)
+            self._lbl_ow_badge.setText("PRO")
+            self._lbl_ow_badge.setStyleSheet(
+                "font-size: 9.5px; font-weight: 700; color: #e5993e; background: #382c1e; "
+                "border: 1px solid #5a4224; border-radius: 3px; padding: 1px 6px;"
+            )
+            self._lbl_ow_badge.setVisible(True)
+            self._sec_one_word.setToolTip("One-Word Caption chỉ có ở gói Pro")
+        else:
+            self._sw_one_word.setEnabled(True)
+            self._btn_one_word_preset.setEnabled(True)
+            self._sec_one_word.setToolTip("")
+            if self._pending_one_word_enabled:
+                self._pending_one_word_enabled = False
+                self._sw_one_word.setChecked(True)
+                self._sync_one_word_ui()
+                self._on_changed()
+                return
+            self._sync_one_word_ui()
+
+    def _sync_one_word_ui(self):
+        if not hasattr(self, "_one_word_body"):
+            return
+        active = self._sw_one_word.isChecked() and not self._one_word_locked
+        self._one_word_body.setVisible(active)
+        if not self._one_word_locked:
+            if active:
+                self._lbl_ow_badge.setText("BẬT")
+                self._lbl_ow_badge.setStyleSheet(
+                    "font-size: 9.5px; font-weight: 700; color: #4ea87a; background: #1c2e26; "
+                    "border: 1px solid #2b4739; border-radius: 3px; padding: 1px 6px;"
+                )
+                self._lbl_ow_badge.setVisible(True)
+            else:
+                self._lbl_ow_badge.setVisible(False)
+
+    def _apply_one_word_impact_style(self):
+        """1-click apply the Reddit-style One-Word Impact visual preset."""
+        if self._one_word_locked:
+            return
+        self._select_font_family("Anton")
+        self._spn_size.setValue(88)
+        if hasattr(self, "_btn_bold"):
+            self._btn_bold.setChecked(True)
+        if hasattr(self, "_btn_italic"):
+            self._btn_italic.setChecked(False)
+        self._btn_font_color.set_color("#FFFFFF")
+        self._btn_stroke_color.set_color("#000000")
+        self._spn_stroke_width.setValue(8.0)
+        self._sw_stroke.setChecked(True)
+        self._sw_bg.setChecked(False)
+        self._sw_shadow.setChecked(False)
+        self._set_alignment_button(5)
+        self._spn_margin_v.setValue(40)
+        self._sw_one_word.setChecked(True)
+        self._on_changed()
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
     def get_style(self) -> SubtitleStylePreset:
+        one_word_on = (
+            hasattr(self, "_sw_one_word")
+            and self._sw_one_word.isChecked()
+            and not self._one_word_locked
+        )
+        max_w = int(self._cmb_one_word_max.currentData() or 1) if hasattr(self, "_cmb_one_word_max") else 1
         return SubtitleStylePreset(
             name=self._preset_name,
-            font_name=self._cmb_font.currentText(),
+            font_name=self._selected_font_family(),
             font_size=self._spn_size.value(),
+            font_bold=self._btn_bold.isChecked() if hasattr(self, "_btn_bold") else False,
+            font_italic=self._btn_italic.isChecked() if hasattr(self, "_btn_italic") else False,
             font_color=self._btn_font_color.color(),
             stroke_color=self._btn_stroke_color.color(),
             stroke_width=self._spn_stroke_width.value(),
@@ -1300,6 +1438,11 @@ class SubtitleStyleEditor(QWidget):
             margin_v=self._spn_margin_v.value(),
             margin_l=self._spn_margin_l.value(),
             margin_r=self._spn_margin_r.value(),
+            one_word_enabled=one_word_on,
+            one_word_max_words=max_w,
+            one_word_uppercase=self._chk_one_word_upper.isChecked() if hasattr(self, "_chk_one_word_upper") else True,
+            one_word_strip_punct=self._chk_one_word_strip.isChecked() if hasattr(self, "_chk_one_word_strip") else True,
+            one_word_audio_sync=self._chk_one_word_sync.isChecked() if hasattr(self, "_chk_one_word_sync") else True,
         )
 
     def set_frame(self, frame: QImage | QPixmap | None):
@@ -1316,10 +1459,12 @@ class SubtitleStyleEditor(QWidget):
 
     def load_from_style(self, style: SubtitleStylePreset):
         self._preset_name = style.name
-        idx = self._cmb_font.findText(style.font_name)
-        if idx >= 0:
-            self._cmb_font.setCurrentIndex(idx)
+        self._select_font_family(style.font_name)
         self._spn_size.setValue(style.font_size)
+        if hasattr(self, "_btn_bold"):
+            self._btn_bold.setChecked(bool(getattr(style, "font_bold", False)))
+        if hasattr(self, "_btn_italic"):
+            self._btn_italic.setChecked(bool(getattr(style, "font_italic", False)))
         self._btn_font_color.set_color(style.font_color)
         self._btn_stroke_color.set_color(style.stroke_color)
         self._spn_stroke_width.setValue(style.stroke_width)
@@ -1340,6 +1485,18 @@ class SubtitleStyleEditor(QWidget):
         self._spn_margin_v.setValue(style.margin_v)
         self._spn_margin_l.setValue(style.margin_l)
         self._spn_margin_r.setValue(style.margin_r)
+        if hasattr(self, "_sw_one_word"):
+            want_ow = bool(getattr(style, "one_word_enabled", False))
+            self._pending_one_word_enabled = want_ow if self._one_word_locked else False
+            self._sw_one_word.setChecked(want_ow and not self._one_word_locked)
+            max_w = max(1, min(3, int(getattr(style, "one_word_max_words", 1))))
+            c_idx = self._cmb_one_word_max.findData(max_w)
+            if c_idx >= 0:
+                self._cmb_one_word_max.setCurrentIndex(c_idx)
+            self._chk_one_word_upper.setChecked(bool(getattr(style, "one_word_uppercase", True)))
+            self._chk_one_word_strip.setChecked(bool(getattr(style, "one_word_strip_punct", True)))
+            self._chk_one_word_sync.setChecked(bool(getattr(style, "one_word_audio_sync", True)))
+            self._sync_one_word_ui()
         self._refresh_preview()
 
     # ------------------------------------------------------------------
@@ -1388,6 +1545,7 @@ class SubtitleStyleEditor(QWidget):
         scroll_layout.setSpacing(10)
 
         # Build and add sections VERTICALLY
+        scroll_layout.addWidget(self._build_one_word_section())
         scroll_layout.addWidget(self._build_text_section())
         scroll_layout.addWidget(self._build_appearance_section())
         scroll_layout.addWidget(self._build_layout_section())
@@ -1457,6 +1615,115 @@ class SubtitleStyleEditor(QWidget):
         lay.addStretch()
         return bar
 
+    # ---- ONE-WORD CAPTION section (Pro) ----
+
+    def _build_one_word_section(self) -> QWidget:
+        sec = QFrame()
+        sec.setObjectName("subtitleOneWordSection")
+        sec.setStyleSheet(
+            f"QFrame#subtitleOneWordSection {{ background: {C_SECTION_BG}; "
+            f"border-radius: 5px; border: 1px solid {C_BORDER}; }}"
+        )
+        self._sec_one_word = sec
+        lay = QVBoxLayout(sec)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
+
+        # Header row: Title + Pro/BẬT badge + ToggleSwitch
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setSpacing(6)
+        lbl_title = QLabel("One-Word Caption")
+        lbl_title.setToolTip("One-Word Caption (hiển thị từng từ khớp giọng đọc)")
+        lbl_title.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        lbl_title.setStyleSheet(
+            f"font-size: 11px; font-weight: 600; color: {C_TEXT}; border: none; background: transparent;"
+        )
+        lbl_title.setMinimumWidth(lbl_title.sizeHint().width() + 14)
+        hdr.addWidget(lbl_title)
+
+        self._lbl_ow_badge = QLabel("PRO")
+        self._lbl_ow_badge.setStyleSheet(
+            "font-size: 9.5px; font-weight: 700; color: #e5993e; background: #382c1e; "
+            "border: 1px solid #5a4224; border-radius: 3px; padding: 1px 6px;"
+        )
+        hdr.addWidget(self._lbl_ow_badge)
+        hdr.addStretch(1)
+
+        self._sw_one_word = ToggleSwitch(False)
+        self._sw_one_word.setAccessibleName("Bật hoặc tắt One-Word Caption")
+        self._sw_one_word.toggled.connect(lambda _on: (self._sync_one_word_ui(), self._on_changed()))
+        hdr.addWidget(self._sw_one_word)
+        lay.addLayout(hdr)
+
+        # Expandable body (shown when enabled & unlocked)
+        self._one_word_body = QWidget()
+        self._one_word_body.setStyleSheet("background: transparent; border: none;")
+        body_lay = QVBoxLayout(self._one_word_body)
+        body_lay.setContentsMargins(0, 2, 0, 0)
+        body_lay.setSpacing(6)
+
+        # Row 1: Words per cue + 1-click Impact style button
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(6)
+        lbl_max = QLabel("Số từ:")
+        lbl_max.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 11px; border: none; background: transparent;")
+        row1.addWidget(lbl_max)
+
+        self._cmb_one_word_max = QComboBox()
+        self._cmb_one_word_max.addItem("1 từ", 1)
+        self._cmb_one_word_max.addItem("2 từ", 2)
+        self._cmb_one_word_max.addItem("3 từ", 3)
+        self._cmb_one_word_max.setMinimumWidth(88)
+        self._cmb_one_word_max.setStyleSheet(self._cmb_style(26))
+        self._cmb_one_word_max.currentIndexChanged.connect(self._on_changed)
+        row1.addWidget(self._cmb_one_word_max)
+
+        self._btn_one_word_preset = QPushButton("Style mẫu")
+        self._btn_one_word_preset.setToolTip("Áp nhanh kiểu One-Word Impact (chữ trắng đậm, viền đen dày, căn giữa)")
+        self._btn_one_word_preset.setStyleSheet(
+            f"QPushButton {{ background: #212328; color: {C_TEXT}; border: 1px solid #31343d; "
+            f"border-radius: 4px; font-size: 10.5px; padding: 3px 8px; min-height: 22px; }}"
+            f"QPushButton:hover {{ background: #2a2d34; border-color: {C_ACCENT}; color: {C_ACCENT}; }}"
+        )
+        self._btn_one_word_preset.clicked.connect(self._apply_one_word_impact_style)
+        row1.addWidget(self._btn_one_word_preset, 1)
+        body_lay.addLayout(row1)
+
+        # Row 2: Uppercase + Strip soft punctuation
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(10)
+        self._chk_one_word_upper = QCheckBox("VIẾT HOA")
+        self._chk_one_word_upper.setChecked(True)
+        self._chk_one_word_upper.setStyleSheet("font-size: 11px;")
+        self._chk_one_word_upper.stateChanged.connect(self._on_changed)
+        row2.addWidget(self._chk_one_word_upper)
+
+        self._chk_one_word_strip = QCheckBox("Ẩn dấu câu")
+        self._chk_one_word_strip.setChecked(True)
+        self._chk_one_word_strip.setToolTip("Ẩn dấu phẩy, chấm cuối từ (giữ ! ? $ %)")
+        self._chk_one_word_strip.setStyleSheet("font-size: 11px;")
+        self._chk_one_word_strip.stateChanged.connect(self._on_changed)
+        row2.addWidget(self._chk_one_word_strip)
+        row2.addStretch(1)
+        body_lay.addLayout(row2)
+
+        # Row 3: Waveform audio sync toggle
+        self._chk_one_word_sync = QCheckBox("Đồng bộ sóng âm (Audio Sync)")
+        self._chk_one_word_sync.setChecked(True)
+        self._chk_one_word_sync.setToolTip(
+            "Phân tích sóng âm 4kHz cắt khoảng lặng & bắt nhịp từ (~1s/10 phút). Tự giữ nguyên nếu SRT đã tách sẵn từng từ."
+        )
+        self._chk_one_word_sync.setStyleSheet("font-size: 11px;")
+        self._chk_one_word_sync.stateChanged.connect(self._on_changed)
+        body_lay.addWidget(self._chk_one_word_sync)
+
+        lay.addWidget(self._one_word_body)
+        self.set_one_word_locked(self._one_word_locked)
+        return sec
+
     # ---- TEXT section ----
 
     def _build_text_section(self) -> QWidget:
@@ -1471,21 +1738,31 @@ class SubtitleStyleEditor(QWidget):
         lay.setVerticalSpacing(6)
         lay.setColumnStretch(1, 1)
 
-        # Row 0: Font | Size
+        # Row 0: Font combo + Custom font import button
         lay.addWidget(QLabel("Phông chữ"), 0, 0)
+        font_row = QHBoxLayout()
+        font_row.setContentsMargins(0, 0, 0, 0)
+        font_row.setSpacing(4)
+
         self._cmb_font = QComboBox()
-        
-        # Lọc danh sách FONTS để chỉ hiển thị những font chữ thực sự đã cài trên hệ thống
-        from PyQt6.QtGui import QFontDatabase
-        system_fonts = QFontDatabase.families()
-        available_fonts = [f for f in self.FONTS if f in system_fonts]
-        if not available_fonts:
-            available_fonts = ["Arial"]
-            
-        self._cmb_font.addItems(available_fonts)
+        self._cmb_font.setMaxVisibleItems(16)
+        self._cmb_font.setMinimumWidth(110)
         self._cmb_font.setStyleSheet(self._cmb_style(26))
+        self._populate_font_combo()
         self._cmb_font.currentIndexChanged.connect(self._on_changed)
-        lay.addWidget(self._cmb_font, 0, 1)
+        font_row.addWidget(self._cmb_font, 1)
+
+        self._btn_add_font = QPushButton("+ Font")
+        self._btn_add_font.setToolTip("Thêm font chữ tùy chỉnh (.ttf, .otf, .ttc) dùng cho cả Preview và FFmpeg")
+        self._btn_add_font.setFixedHeight(26)
+        self._btn_add_font.setStyleSheet(
+            f"QPushButton {{ background: #212328; color: {C_TEXT}; border: 1px solid #31343d; "
+            f"border-radius: 4px; font-size: 10.5px; padding: 0 7px; }}"
+            f"QPushButton:hover {{ background: #2a2d34; border-color: {C_ACCENT}; color: {C_ACCENT}; }}"
+        )
+        self._btn_add_font.clicked.connect(self._on_import_custom_font)
+        font_row.addWidget(self._btn_add_font, 0)
+        lay.addLayout(font_row, 0, 1)
 
         lay.addWidget(QLabel("Cỡ"), 1, 0)
         self._spn_size = self._spin(14, 120, 36, 2, "", 60)
@@ -1498,9 +1775,47 @@ class SubtitleStyleEditor(QWidget):
         self._btn_font_color.color_changed.connect(self._on_changed)
         lay.addWidget(self._btn_font_color, 2, 1)
 
+        # Bold & Italic toggle buttons
+        bi_wrap = QWidget()
+        bi_wrap.setStyleSheet("background: transparent; border: none;")
+        bi_lay = QHBoxLayout(bi_wrap)
+        bi_lay.setContentsMargins(0, 0, 0, 0)
+        bi_lay.setSpacing(4)
+        bi_qss = (
+            f"QPushButton {{ background: {C_ELEVATED_BG}; color: {C_TEXT_MUTED}; "
+            f"border: 1px solid {C_BORDER}; border-radius: 4px; font-size: 12px; padding: 0; }}"
+            f"QPushButton:hover {{ background: {C_HOVER}; border-color: {C_ACCENT}; color: {C_TEXT}; }}"
+            f"QPushButton:checked {{ background: {C_ACCENT}; color: #111214; border-color: {C_ACCENT}; }}"
+        )
+        self._btn_bold = QPushButton("B")
+        self._btn_bold.setCheckable(True)
+        self._btn_bold.setFixedSize(28, 28)
+        self._btn_bold.setToolTip("In đậm (Bold)")
+        self._btn_bold.setAccessibleName("In đậm")
+        b_font = self._btn_bold.font()
+        b_font.setBold(True)
+        self._btn_bold.setFont(b_font)
+        self._btn_bold.setStyleSheet(bi_qss)
+        self._btn_bold.toggled.connect(self._on_changed)
+        bi_lay.addWidget(self._btn_bold)
+
+        self._btn_italic = QPushButton("I")
+        self._btn_italic.setCheckable(True)
+        self._btn_italic.setFixedSize(28, 28)
+        self._btn_italic.setToolTip("In nghiêng (Italic)")
+        self._btn_italic.setAccessibleName("In nghiêng")
+        i_font = self._btn_italic.font()
+        i_font.setItalic(True)
+        self._btn_italic.setFont(i_font)
+        self._btn_italic.setStyleSheet(bi_qss)
+        self._btn_italic.toggled.connect(self._on_changed)
+        bi_lay.addWidget(self._btn_italic)
+        bi_lay.addStretch(1)
+
         compact_flow = FlowWidget()
         compact_flow.add_field("Cỡ:", self._spn_size)
         compact_flow.add_field("Màu:", self._btn_font_color)
+        compact_flow.add_field("Kiểu:", bi_wrap, input_width=64)
         lay.addWidget(compact_flow, 1, 0, 2, 2)
         for label in sec.findChildren(QLabel, options=Qt.FindChildOption.FindDirectChildrenOnly):
             if label.text() in {"Cỡ", "Màu"}:
@@ -1512,6 +1827,167 @@ class SubtitleStyleEditor(QWidget):
             if not w.toolTip():
                 w.setToolTip(w.text())
         return sec
+
+    def _selected_font_family(self) -> str:
+        """Return the real font family name for the currently selected combo item."""
+        data = self._cmb_font.currentData()
+        return str(data) if data else self._cmb_font.currentText()
+
+    def _select_font_family(self, font_name: str):
+        """Select a font in `_cmb_font` by real family name (UserRole) or display label."""
+        if not font_name:
+            return
+        idx = self._cmb_font.findData(font_name)
+        if idx < 0:
+            idx = self._cmb_font.findText(font_name)
+        if idx >= 0:
+            self._cmb_font.setCurrentIndex(idx)
+
+    def _populate_font_combo(self, select_font: str | None = None):
+        """Populate font picker in priority order:
+        1. Bundled Reddit Story fonts pinned at top as `Font Reddit 1` .. `Font Reddit 6`,
+        2. User-imported custom fonts (%APPDATA%\\EncoMie\\fonts),
+        3. Curated popular video/caption fonts installed on the system,
+        4. All remaining installed system fonts (alphabetical, excluding @-vertical aliases).
+        """
+        from PyQt6.QtGui import QFontDatabase
+        from core.app_paths import BUNDLED_REDDIT_FONTS, ensure_bundled_fonts_synced, list_custom_font_files
+
+        if not hasattr(self, "_loaded_custom_font_paths"):
+            self._loaded_custom_font_paths: set[str] = set()
+        if not hasattr(self, "_custom_font_families"):
+            self._custom_font_families: list[str] = []
+
+        fonts_dir = ensure_bundled_fonts_synced()
+        bundled_filenames = {fname for _, fname, _, _ in BUNDLED_REDDIT_FONTS}
+
+        # 1. Register bundled Reddit fonts in exact order (Font Reddit 1..6)
+        reddit_entries: list[tuple[str, str, str]] = []  # (alias, real_family, tooltip)
+        reddit_families: set[str] = set()
+        for alias, fname, preferred_fam, desc in BUNDLED_REDDIT_FONTS:
+            fpath = fonts_dir / fname
+            real_fam = preferred_fam
+            if fpath.is_file():
+                key = str(fpath.resolve())
+                if key not in self._loaded_custom_font_paths:
+                    fid = QFontDatabase.addApplicationFont(str(fpath))
+                    if fid >= 0:
+                        self._loaded_custom_font_paths.add(key)
+                        fams = QFontDatabase.applicationFontFamilies(fid)
+                        if preferred_fam in fams:
+                            real_fam = preferred_fam
+                        elif fams:
+                            real_fam = fams[-1]
+                reddit_entries.append((alias, real_fam, f"{alias} ({desc})"))
+                reddit_families.add(real_fam)
+
+        # 2. Register any additional user-imported custom fonts
+        for font_path in list_custom_font_files():
+            if font_path.name in bundled_filenames:
+                continue
+            key = str(font_path.resolve())
+            if key not in self._loaded_custom_font_paths:
+                fid = QFontDatabase.addApplicationFont(str(font_path))
+                if fid >= 0:
+                    self._loaded_custom_font_paths.add(key)
+                    for fam in QFontDatabase.applicationFontFamilies(fid):
+                        if fam and fam not in self._custom_font_families:
+                            self._custom_font_families.append(fam)
+
+        system_fonts = [
+            f for f in QFontDatabase.families()
+            if f and not f.startswith("@")
+        ]
+        system_set = set(system_fonts)
+
+        items: list[tuple[str, str, str]] = []  # (display_label, real_family, tooltip)
+        seen_families: set[str] = set()
+
+        for alias, real_fam, tip in reddit_entries:
+            items.append((alias, real_fam, tip))
+            seen_families.add(real_fam)
+
+        for fam in self._custom_font_families:
+            if fam not in seen_families:
+                items.append((fam, fam, f"{fam} (Font tùy chỉnh)"))
+                seen_families.add(fam)
+
+        for fam in self.FONTS:
+            if (not system_set or fam in system_set) and fam not in seen_families:
+                items.append((fam, fam, fam))
+                seen_families.add(fam)
+
+        for fam in sorted(system_fonts, key=str.lower):
+            if fam not in seen_families:
+                items.append((fam, fam, fam))
+                seen_families.add(fam)
+
+        if not items:
+            items = [(fam, fam, fam) for fam in self.FONTS]
+
+        prev = select_font or (self._selected_font_family() if self._cmb_font.count() else "")
+        self._cmb_font.blockSignals(True)
+        self._cmb_font.clear()
+        for label, real_fam, tip in items:
+            self._cmb_font.addItem(label, real_fam)
+            self._cmb_font.setItemData(self._cmb_font.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        if prev:
+            self._select_font_family(prev)
+        self._cmb_font.blockSignals(False)
+
+    def _on_import_custom_font(self):
+        """Import one or more .ttf/.otf/.ttc fonts into EncoMie's custom fonts folder."""
+        import shutil
+        from pathlib import Path
+        from PyQt6.QtGui import QFontDatabase
+        from PyQt6.QtWidgets import QFileDialog, QMessageBox
+        from core.app_paths import FONT_EXTENSIONS, get_custom_fonts_dir
+
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Chọn file font chữ tùy chỉnh",
+            "",
+            "Font files (*.ttf *.otf *.ttc)",
+        )
+        if not files:
+            return
+
+        fonts_dir = get_custom_fonts_dir()
+        first_new_family = None
+        imported_count = 0
+        for src in files:
+            src_path = Path(src)
+            if not src_path.is_file() or src_path.suffix.lower() not in FONT_EXTENSIONS:
+                QMessageBox.warning(self, "Thêm font", f"File '{src_path.name}' không phải định dạng font (.ttf/.otf/.ttc).")
+                continue
+            dst_path = fonts_dir / src_path.name
+            copied_new = False
+            try:
+                if src_path.resolve() != dst_path.resolve():
+                    shutil.copy2(src_path, dst_path)
+                    copied_new = True
+                fid = QFontDatabase.addApplicationFont(str(dst_path))
+                if fid < 0:
+                    if copied_new and dst_path.exists():
+                        dst_path.unlink(missing_ok=True)
+                    QMessageBox.warning(self, "Thêm font", f"File font '{src_path.name}' không hợp lệ hoặc bị hỏng.")
+                    continue
+                self._loaded_custom_font_paths.add(str(dst_path.resolve()))
+                fams = QFontDatabase.applicationFontFamilies(fid)
+                for fam in fams:
+                    if fam and fam not in self._custom_font_families:
+                        self._custom_font_families.append(fam)
+                    if fam and first_new_family is None:
+                        first_new_family = fam
+                imported_count += 1
+            except Exception as exc:
+                if copied_new and dst_path.exists():
+                    dst_path.unlink(missing_ok=True)
+                QMessageBox.warning(self, "Thêm font", f"Không thể nạp font '{src_path.name}': {exc}")
+
+        if imported_count > 0:
+            self._populate_font_combo(select_font=first_new_family)
+            self._on_changed()
 
     # ---- APPEARANCE section ----
 

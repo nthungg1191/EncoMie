@@ -19,11 +19,11 @@ if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
 
 from PyQt6.QtWidgets import (
-    QMainWindow, QWidget, QDialog, QVBoxLayout, QHBoxLayout,
+    QApplication, QMainWindow, QWidget, QDialog, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QFileDialog,
     QTableWidget, QTableWidgetItem, QHeaderView,
     QGroupBox, QComboBox, QSpinBox, QDoubleSpinBox, QAbstractSpinBox,
-    QPlainTextEdit, QProgressBar, QSplitter, QCheckBox,
+    QPlainTextEdit, QProgressBar, QSplitter, QCheckBox, QSlider,
     QSizePolicy, QMessageBox,
     QFrame, QGridLayout, QAbstractItemView, QTabWidget,
     QScrollArea, QLayout
@@ -722,7 +722,64 @@ class MainWindow(QMainWindow):
         self.preview_widget.setCursor(Qt.CursorShape.PointingHandCursor)
         self.preview_widget.setToolTip("Click để làm mới khung hình xem trước")
         self.preview_widget.setVisible(True)
-        sub_view_lay.addWidget(self.preview_widget)
+        sub_view_lay.addWidget(self.preview_widget, 1)
+
+        # 60-second Real-Time One-Word Play Preview bar (visible only when One-Word Caption is ON)
+        self.ow_preview_bar = QFrame()
+        self.ow_preview_bar.setObjectName("owPreviewBar")
+        self.ow_preview_bar.setFixedHeight(36)
+        self.ow_preview_bar.setStyleSheet(
+            "QFrame#owPreviewBar { background: #131417; border: 1px solid #26282e; "
+            "border-radius: 5px; margin-top: 4px; }"
+        )
+        ow_lay = QHBoxLayout(self.ow_preview_bar)
+        ow_lay.setContentsMargins(8, 3, 10, 3)
+        ow_lay.setSpacing(8)
+
+        self.btn_ow_play = QPushButton("▶ Nghe thử 60s")
+        self.btn_ow_play.setToolTip("Phát 60 giây đầu audio & đồng bộ từng từ trực tiếp trên khung Preview")
+        self.btn_ow_play.setFixedHeight(24)
+        self.btn_ow_play.setMinimumWidth(112)
+        self.btn_ow_play.setStyleSheet(
+            "QPushButton { background: #e5993e; color: #111214; border: none; "
+            "border-radius: 4px; font-size: 11px; font-weight: 700; padding: 0 10px; }"
+            "QPushButton:hover { background: #f0a850; }"
+            "QPushButton:disabled { background: #26282e; color: #636875; }"
+        )
+        self.btn_ow_play.clicked.connect(self._toggle_one_word_preview)
+        ow_lay.addWidget(self.btn_ow_play)
+
+        self.sld_ow_seek = QSlider(Qt.Orientation.Horizontal)
+        self.sld_ow_seek.setRange(0, 60000)
+        self.sld_ow_seek.setValue(0)
+        self.sld_ow_seek.setEnabled(False)
+        self.sld_ow_seek.sliderMoved.connect(self._on_ow_seek_moved)
+        ow_lay.addWidget(self.sld_ow_seek, 1)
+
+        self.lbl_ow_time = QLabel("0:00 / 1:00")
+        self.lbl_ow_time.setStyleSheet(
+            "color: #9499a6; font-size: 11px; font-family: Consolas, monospace; border: none; background: transparent;"
+        )
+        self.lbl_ow_time.setFixedWidth(74)
+        self.lbl_ow_time.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        ow_lay.addWidget(self.lbl_ow_time)
+
+        self.ow_preview_bar.setVisible(False)
+        sub_view_lay.addWidget(self.ow_preview_bar, 0)
+
+        # Playback state (lazy-initialized QMediaPlayer so startup stays instant)
+        self._ow_player = None
+        self._ow_audio_output = None
+        self._ow_timer = QTimer(self)
+        self._ow_timer.setInterval(20)
+        self._ow_timer.timeout.connect(self._on_ow_preview_tick)
+        self._ow_cues: list[tuple[int, int, str]] = []
+        self._ow_starts: list[int] = []
+        self._ow_cache_key = None
+        self._ow_temp_wav: str = ""
+        self._ow_duration_ms: int = 60000
+        self._ow_playing: bool = False
+
         viewer_lay.addWidget(self.middle_sub_container)
 
         # 2. Edit Video Viewer (Video Layout Preview)
@@ -751,6 +808,11 @@ class MainWindow(QMainWindow):
         """Sync style changes from style_panel to preview_widget."""
         if hasattr(self, "preview_widget"):
             self.preview_widget.set_style(style)
+        ow_on = bool(getattr(style, "one_word_enabled", False))
+        if hasattr(self, "ow_preview_bar"):
+            self.ow_preview_bar.setVisible(ow_on)
+            if not ow_on and getattr(self, "_ow_playing", False):
+                self._stop_one_word_preview()
         self._active_preset = None
 
     def _on_resolution_changed(self):
@@ -781,6 +843,22 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_save_timer"):
             self._save_timer.start(1000)
 
+    def _on_bg_dim_changed(self, val: float):
+        if hasattr(self, "video_layout_preview") and hasattr(self.video_layout_preview, "set_bg_dim"):
+            self.video_layout_preview.set_bg_dim(val)
+        if hasattr(self, "preview_widget") and hasattr(self.preview_widget, "set_bg_dim"):
+            self.preview_widget.set_bg_dim(val)
+        if hasattr(self, "_save_timer"):
+            self._save_timer.start(1000)
+
+    def _on_bg_blur_changed(self, val: float):
+        if hasattr(self, "video_layout_preview") and hasattr(self.video_layout_preview, "set_bg_blur"):
+            self.video_layout_preview.set_bg_blur(val)
+        if hasattr(self, "preview_widget") and hasattr(self.preview_widget, "set_bg_blur"):
+            self.preview_widget.set_bg_blur(val)
+        if hasattr(self, "_save_timer"):
+            self._save_timer.start(1000)
+
     def _on_preview_bg_zoom_changed(self, val: float):
         if hasattr(self, "spn_bg_zoom"):
             self.spn_bg_zoom.blockSignals(True)
@@ -794,12 +872,21 @@ class MainWindow(QMainWindow):
     def _apply_entitlements_to_ui(self, info):
         try:
             from core.entitlements import Entitlements
-            locked = not Entitlements.from_license(info).color_grade
+            ent = Entitlements.from_license(info)
+            locked = not ent.color_grade
             for ctrl in list(getattr(self, "logo_layers", [])) + list(getattr(self, "video_layer_widgets", [])):
                 if hasattr(ctrl, "set_color_locked"):
                     ctrl.set_color_locked(locked)
-        except Exception:
-            pass
+            if hasattr(self, "style_panel") and hasattr(self.style_panel, "set_one_word_locked"):
+                ow_locked = not ent.one_word_caption
+                self.style_panel.set_one_word_locked(ow_locked)
+                if ow_locked:
+                    if getattr(self, "_ow_playing", False):
+                        self._stop_one_word_preview()
+                    if hasattr(self, "ow_preview_bar"):
+                        self.ow_preview_bar.setVisible(False)
+        except Exception as exc:
+            self._log_debug(f"Entitlement UI sync failed: {exc}")
 
     def _update_logo_preview_frames(self):
         if not hasattr(self, "preview_widget") or not hasattr(self, "logo_layers") or not self.logo_layers:
@@ -924,6 +1011,7 @@ class MainWindow(QMainWindow):
         self.inspector_tab_widget = QTabWidget()
         self.inspector_tab_widget.tabBar().setVisible(False) # Hide original tabbar
         self.inspector_tab_widget.setStyleSheet("QTabWidget::pane { border: none; background: transparent; }")
+        self.inspector_tab_widget.currentChanged.connect(self._sync_preview_guides)
 
         # Tab 0: Subtitle & Style
         tab_sub = QWidget()
@@ -1184,16 +1272,41 @@ class MainWindow(QMainWindow):
         zoom_row.addWidget(self.spn_bg_zoom, 1)
 
         r_lay.addLayout(zoom_row)
+
+        self.spn_bg_dim = QDoubleSpinBox(grp_render)
+        self.spn_bg_dim.setRange(0, 90)
+        self.spn_bg_dim.setProperty("spinDebugName", "export.bg_dim")
+        self.spn_bg_dim.setDecimals(0)
+        self.spn_bg_dim.setValue(0.0)
+        self.spn_bg_dim.setSingleStep(5.0)
+        self.spn_bg_dim.setSuffix(" %")
+        self.spn_bg_dim.setToolTip("Làm tối/mờ nền để phụ đề và layer nổi bật hơn (0% = giữ nguyên)")
+        self.spn_bg_dim.valueChanged.connect(self._on_bg_dim_changed)
+
+        self.spn_bg_blur = QDoubleSpinBox(grp_render)
+        self.spn_bg_blur.setRange(0.0, 25.0)
+        self.spn_bg_blur.setProperty("spinDebugName", "export.bg_blur")
+        self.spn_bg_blur.setDecimals(1)
+        self.spn_bg_blur.setValue(0.0)
+        self.spn_bg_blur.setSingleStep(0.5)
+        self.spn_bg_blur.setToolTip("Làm nhòe video nền bằng Gaussian Blur (0 = không nhòe)")
+        self.spn_bg_blur.valueChanged.connect(self._on_bg_blur_changed)
+
         perf_flow = FlowWidget()
         perf_flow.add_field("FPS:", self.cmb_fps, input_width=78)
         perf_flow.add_field("Luồng:", self.spn_concurrent, input_width=78)
         r_lay.addWidget(perf_flow)
 
-        bg_flow = FlowWidget()
-        bg_flow.add_field("Chậm min:", self.spn_slow_min, input_width=78)
-        bg_flow.add_field("Chậm max:", self.spn_slow_max, input_width=78)
-        bg_flow.add_field("Thu phóng:", self.spn_bg_zoom, input_width=78)
-        r_lay.addWidget(bg_flow)
+        speed_flow = FlowWidget()
+        speed_flow.add_field("Chậm min:", self.spn_slow_min, input_width=78)
+        speed_flow.add_field("Chậm max:", self.spn_slow_max, input_width=78)
+        r_lay.addWidget(speed_flow)
+
+        bg_fx_flow = FlowWidget()
+        bg_fx_flow.add_field("Thu phóng:", self.spn_bg_zoom, input_width=78)
+        bg_fx_flow.add_field("Làm mờ:", self.spn_bg_dim, input_width=78)
+        bg_fx_flow.add_field("Làm nhòe:", self.spn_bg_blur, input_width=78)
+        r_lay.addWidget(bg_fx_flow)
         for label in (fps_lbl, concurrent_lbl, speed_lbl, min_lbl, max_lbl, zoom_lbl):
             label.hide()
         tab_export_lay.addWidget(grp_render)
@@ -1393,6 +1506,8 @@ class MainWindow(QMainWindow):
             name="Restored",
             font_name=s.get("font_name", "Arial"),
             font_size=s.get("font_size", 40),
+            font_bold=bool(s.get("font_bold", False)),
+            font_italic=bool(s.get("font_italic", False)),
             font_color=s.get("font_color", "#FFFFFF"),
             stroke_color=s.get("stroke_color", "#000000"),
             stroke_width=s.get("stroke_width", 2.0),
@@ -1413,6 +1528,11 @@ class MainWindow(QMainWindow):
             margin_v=s.get("margin_v", 50),
             margin_l=s.get("margin_l", 20),
             margin_r=s.get("margin_r", 20),
+            one_word_enabled=bool(s.get("one_word_enabled", False)),
+            one_word_max_words=int(s.get("one_word_max_words", 1)),
+            one_word_uppercase=bool(s.get("one_word_uppercase", True)),
+            one_word_strip_punct=bool(s.get("one_word_strip_punct", True)),
+            one_word_audio_sync=bool(s.get("one_word_audio_sync", True)),
         )
         self.style_panel.load_from_style(preset)
 
@@ -1423,6 +1543,12 @@ class MainWindow(QMainWindow):
         bg_zoom_val = float(s.get("bg_zoom", 100.0))
         self.spn_bg_zoom.setValue(bg_zoom_val)
         self._on_bg_zoom_changed(bg_zoom_val)
+        bg_dim_val = float(s.get("bg_dim", 0.0))
+        self.spn_bg_dim.setValue(bg_dim_val)
+        self._on_bg_dim_changed(bg_dim_val)
+        bg_blur_val = float(s.get("bg_blur", 0.0))
+        self.spn_bg_blur.setValue(bg_blur_val)
+        self._on_bg_blur_changed(bg_blur_val)
 
         # Tolerate legacy int-saved fps values (30) and the old "23" for 23.976.
         _fps_saved = str(s.get("fps", "30"))
@@ -1597,6 +1723,8 @@ class MainWindow(QMainWindow):
                 "slow_min": self.spn_slow_min.value(),
                 "slow_max": self.spn_slow_max.value(),
                 "bg_zoom": self.spn_bg_zoom.value(),
+                "bg_dim": self.spn_bg_dim.value(),
+                "bg_blur": self.spn_bg_blur.value(),
             },
             "pairs": [
                 {
@@ -1629,6 +1757,8 @@ class MainWindow(QMainWindow):
             "vid_bg_files": self.pick_vid_bg.selected_files(),
             "font_name": style.font_name,
             "font_size": style.font_size,
+            "font_bold": style.font_bold,
+            "font_italic": style.font_italic,
             "font_color": style.font_color,
             "stroke_color": style.stroke_color,
             "stroke_width": style.stroke_width,
@@ -1649,10 +1779,17 @@ class MainWindow(QMainWindow):
             "margin_v": style.margin_v,
             "margin_l": style.margin_l,
             "margin_r": style.margin_r,
+            "one_word_enabled": style.one_word_enabled,
+            "one_word_max_words": style.one_word_max_words,
+            "one_word_uppercase": style.one_word_uppercase,
+            "one_word_strip_punct": style.one_word_strip_punct,
+            "one_word_audio_sync": style.one_word_audio_sync,
             "resolution": self.cmb_resolution.currentIndex(),
             "slow_min": self.spn_slow_min.value(),
             "slow_max": self.spn_slow_max.value(),
             "bg_zoom": self.spn_bg_zoom.value(),
+            "bg_dim": self.spn_bg_dim.value(),
+            "bg_blur": self.spn_bg_blur.value(),
             "codec": CODECS[self.cmb_codec.currentIndex()][1],
             "fps": self.cmb_fps.currentData(),
             "use_gpu": True,
@@ -1850,6 +1987,8 @@ class MainWindow(QMainWindow):
                 "slow_min": self.spn_slow_min.value(),
                 "slow_max": self.spn_slow_max.value(),
                 "bg_zoom": self.spn_bg_zoom.value(),
+                "bg_dim": self.spn_bg_dim.value(),
+                "bg_blur": self.spn_bg_blur.value(),
             },
             "pairs": matched_pairs,
         }
@@ -1984,32 +2123,9 @@ class MainWindow(QMainWindow):
         )
         if not ok or not name.strip():
             return
+        from dataclasses import replace as _dc_replace
         style = self.style_panel.get_style()
-        preset = SubtitleStylePreset(
-            name=name.strip(),
-            font_name=style.font_name,
-            font_size=style.font_size,
-            font_color=style.font_color,
-            stroke_color=style.stroke_color,
-            stroke_width=style.stroke_width,
-            stroke_enabled=style.stroke_enabled,
-            bg_color=style.bg_color,
-            bg_opacity=style.bg_opacity,
-            bg_padding_x=style.bg_padding_x,
-            bg_padding_y=style.bg_padding_y,
-            bg_corner_radius=style.bg_corner_radius,
-            bg_enabled=style.bg_enabled,
-            shadow_color=style.shadow_color,
-            shadow_opacity=style.shadow_opacity,
-            shadow_angle=style.shadow_angle,
-            shadow_distance=style.shadow_distance,
-            shadow_blur=style.shadow_blur,
-            shadow_enabled=style.shadow_enabled,
-            alignment=style.alignment,
-            margin_v=style.margin_v,
-            margin_l=style.margin_l,
-            margin_r=style.margin_r,
-        )
+        preset = _dc_replace(style, name=name.strip())
         self._presets = StylePresetService.add_preset(preset)
         self.cmb_preset.addItem(name.strip())
         self.cmb_preset.setCurrentIndex(self.cmb_preset.count() - 1)
@@ -2039,6 +2155,8 @@ class MainWindow(QMainWindow):
                 slow_min=self.spn_slow_min.value(),
                 slow_max=self.spn_slow_max.value(),
                 bg_zoom=self.spn_bg_zoom.value(),
+                bg_dim=self.spn_bg_dim.value(),
+                bg_blur=self.spn_bg_blur.value(),
                 codec=codec_val,
                 use_gpu="nvenc" in codec_val,
                 logo_path=None,
@@ -2067,6 +2185,8 @@ class MainWindow(QMainWindow):
                 slow_min=self.spn_slow_min.value(),
                 slow_max=self.spn_slow_max.value(),
                 bg_zoom=self.spn_bg_zoom.value(),
+                bg_dim=self.spn_bg_dim.value(),
+                bg_blur=self.spn_bg_blur.value(),
                 codec=codec_val,
                 use_gpu="nvenc" in codec_val,
                 logo_path=layer1.path if (layer1 and layer1.enabled) else None,
@@ -2110,6 +2230,8 @@ class MainWindow(QMainWindow):
         return True
 
     def _start_render(self):
+        if getattr(self, "_ow_playing", False):
+            self._stop_one_word_preview()
         if not self._guard_license_active():
             return
         if not self._validate():
@@ -2402,10 +2524,19 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Hoàn tác", msg)
         self._log(f"[Thời gian] Hoàn tác: {restored} file khôi phục")
 
+    def _sync_preview_guides(self, inspector_idx: int):
+        """Hide layer borders/handles on Export tab (idx == 2) for a clean WYSIWYG preview."""
+        show_guides = (inspector_idx != 2)
+        if hasattr(self, "preview_widget") and hasattr(self.preview_widget, "set_show_guides"):
+            self.preview_widget.set_show_guides(show_guides)
+        if hasattr(self, "video_layout_preview") and hasattr(self.video_layout_preview, "set_show_guides"):
+            self.video_layout_preview.set_show_guides(show_guides)
+
     def _on_inspector_tab_clicked(self, idx: int):
         self.inspector_tab_widget.setCurrentIndex(idx)
         for i, btn in enumerate(self.inspector_tab_buttons):
             btn.setChecked(i == idx)
+        self._sync_preview_guides(idx)
 
     # ------------------------------------------------------------------
     # Edit Video Interactive Event Slots
@@ -2434,10 +2565,13 @@ class MainWindow(QMainWindow):
         self.inspector_tab_widget.setCurrentIndex(0)
         for i, btn in enumerate(self.inspector_tab_buttons):
             btn.setChecked(i == 0)
+        self._sync_preview_guides(0)
         
         self._scan_pairs()
 
     def _on_mode_video_clicked(self):
+        if getattr(self, "_ow_playing", False):
+            self._stop_one_word_preview()
         self.btn_tab_sub.setChecked(False)
         self.btn_tab_video.setChecked(True)
         
@@ -2460,6 +2594,7 @@ class MainWindow(QMainWindow):
         self.inspector_tab_widget.setCurrentIndex(1)
         for i, btn in enumerate(self.inspector_tab_buttons):
             btn.setChecked(i == 1)
+        self._sync_preview_guides(1)
         
         self._on_video_layer_changed()
         self._scan_video_batch()
@@ -2821,7 +2956,202 @@ class MainWindow(QMainWindow):
         finally:
             table.blockSignals(False)
 
+    # ------------------------------------------------------------------
+    # One-Word Caption 60s Real-Time Play Preview
+    # ------------------------------------------------------------------
+
+    def _resolve_one_word_preview_pair(self) -> tuple[str, str]:
+        """Return (audio_path, srt_path) for the currently selected or first matched pair."""
+        selected = self.pair_table.selectedRanges() if hasattr(self, "pair_table") else []
+        if selected:
+            row = selected[0].topRow()
+            if 0 <= row < len(self._pairs):
+                pair = self._pairs[row]
+                if pair.audio_path and pair.srt_path:
+                    return pair.audio_path, pair.srt_path
+        for pair in getattr(self, "_pairs", []):
+            if pair.audio_path and pair.srt_path and os.path.exists(pair.audio_path) and os.path.exists(pair.srt_path):
+                return pair.audio_path, pair.srt_path
+        auds = self.pick_audio.selected_files() if hasattr(self, "pick_audio") else []
+        srts = self.pick_srt.selected_files() if hasattr(self, "pick_srt") else []
+        return (auds[0] if auds else ""), (srts[0] if srts else "")
+
+    @staticmethod
+    def _fmt_mmss(ms: int) -> str:
+        s = max(0, int(ms // 1000))
+        return f"{s // 60}:{s % 60:02d}"
+
+    def _toggle_one_word_preview(self):
+        if getattr(self, "_ow_playing", False):
+            self._stop_one_word_preview()
+            return
+
+        style = self.style_panel.get_style()
+        if not style.one_word_enabled:
+            return
+
+        audio_path, srt_path = self._resolve_one_word_preview_pair()
+        if not audio_path or not os.path.exists(audio_path) or not srt_path or not os.path.exists(srt_path):
+            QMessageBox.information(
+                self,
+                "Nghe thử 60s",
+                "Vui lòng chọn ít nhất 1 cặp file Audio và SRT để nghe thử One-Word Caption.",
+            )
+            return
+
+        try:
+            from PyQt6.QtCore import QUrl
+            from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+        except Exception as exc:
+            QMessageBox.warning(self, "Nghe thử 60s", f"Không thể khởi tạo trình phát âm thanh QtMultimedia: {exc}")
+            return
+
+        from core.word_aligner import align_entries_to_words, extract_preview_audio_wav
+
+        self.btn_ow_play.setEnabled(False)
+        self.btn_ow_play.setText("Đang xử lý...")
+        QApplication.processEvents()
+
+        try:
+            st_a = os.stat(audio_path)
+            st_s = os.stat(srt_path)
+            wav_key = (os.path.abspath(audio_path), st_a.st_mtime_ns, st_a.st_size)
+            cues_key = (
+                wav_key,
+                os.path.abspath(srt_path), st_s.st_mtime_ns, st_s.st_size,
+                style.one_word_max_words, style.one_word_audio_sync,
+            )
+            if self._ow_cache_key != cues_key:
+                entries = SrtService.parse(srt_path)
+                aligned = align_entries_to_words(
+                    entries,
+                    audio_path=audio_path,
+                    max_words=style.one_word_max_words,
+                    uppercase=False,     # format live so user can toggle ALL CAPS / punct mid-playback
+                    strip_punct=False,
+                    audio_sync=style.one_word_audio_sync,
+                    max_duration_s=60.0,
+                )
+                self._ow_cues = [(e.start_ms(), e.end_ms(), e.text) for e in aligned]
+                self._ow_starts = [c[0] for c in self._ow_cues]
+                self._ow_cache_key = cues_key
+
+            if getattr(self, "_ow_wav_key", None) != wav_key or not self._ow_temp_wav or not os.path.exists(self._ow_temp_wav):
+                # Release Windows file handle on QMediaPlayer before overwriting WAV
+                if self._ow_player is not None:
+                    self._ow_player.stop()
+                    self._ow_player.setSource(QUrl())
+                if not self._ow_temp_wav:
+                    import tempfile
+                    fd, tmp_wav = tempfile.mkstemp(prefix="encomie_ow60_", suffix=".wav")
+                    os.close(fd)
+                    self._ow_temp_wav = tmp_wav
+                if not extract_preview_audio_wav(audio_path, self._ow_temp_wav, duration_s=60.0):
+                    raise RuntimeError("FFmpeg không thể trích xuất 60 giây âm thanh xem trước.")
+                self._ow_wav_key = wav_key
+
+            if self._ow_player is None:
+                self._ow_audio_output = QAudioOutput(self)
+                self._ow_audio_output.setVolume(1.0)
+                self._ow_player = QMediaPlayer(self)
+                self._ow_player.setAudioOutput(self._ow_audio_output)
+
+            self._ow_player.stop()
+            self._ow_player.setSource(QUrl.fromLocalFile(self._ow_temp_wav))
+            self._ow_duration_ms = 60000
+            self.sld_ow_seek.setRange(0, self._ow_duration_ms)
+            self.sld_ow_seek.setValue(0)
+            self.sld_ow_seek.setEnabled(True)
+            self._ow_playing = True
+            self.btn_ow_play.setText("■ Dừng")
+            self.btn_ow_play.setEnabled(True)
+            self._ow_player.play()
+            self._ow_timer.start()
+        except Exception as exc:
+            self._stop_one_word_preview()
+            QMessageBox.warning(self, "Nghe thử 60s", f"Lỗi chuẩn bị nghe thử: {exc}")
+
+    def _lookup_ow_word(self, pos_ms: int) -> str:
+        if not self._ow_cues:
+            return ""
+        import bisect
+        idx = bisect.bisect_right(self._ow_starts, pos_ms) - 1
+        if idx < 0:
+            return ""
+        s_ms, e_ms, raw_txt = self._ow_cues[idx]
+        if s_ms <= pos_ms < e_ms:
+            from core.word_aligner import format_caption_text
+            style = getattr(self.preview_widget, "_style", None)
+            return format_caption_text(
+                raw_txt,
+                uppercase=bool(getattr(style, "one_word_uppercase", True)),
+                strip_punct=bool(getattr(style, "one_word_strip_punct", True)),
+            )
+        return ""
+
+    def _on_ow_preview_tick(self):
+        if not self._ow_playing or self._ow_player is None:
+            return
+        status_name = self._ow_player.mediaStatus().name
+        if status_name in ("EndOfMedia", "InvalidMedia"):
+            self._stop_one_word_preview()
+            return
+        dur = self._ow_player.duration()
+        if dur > 0:
+            eff_dur = min(60000, int(dur))
+            if eff_dur != self._ow_duration_ms:
+                self._ow_duration_ms = eff_dur
+                self.sld_ow_seek.setRange(0, eff_dur)
+        pos = int(self._ow_player.position())
+        if pos >= self._ow_duration_ms or (
+            self._ow_player.playbackState().name == "StoppedState" and pos > 0
+        ):
+            self._stop_one_word_preview()
+            return
+        if not self.sld_ow_seek.isSliderDown():
+            self.sld_ow_seek.setValue(pos)
+        self.lbl_ow_time.setText(f"{self._fmt_mmss(pos)} / {self._fmt_mmss(self._ow_duration_ms)}")
+        self.preview_widget.set_override_text(self._lookup_ow_word(pos))
+
+    def _on_ow_seek_moved(self, pos_ms: int):
+        if self._ow_player is not None and self._ow_playing:
+            self._ow_player.setPosition(int(pos_ms))
+            self.lbl_ow_time.setText(f"{self._fmt_mmss(pos_ms)} / {self._fmt_mmss(self._ow_duration_ms)}")
+            self.preview_widget.set_override_text(self._lookup_ow_word(int(pos_ms)))
+
+    def _stop_one_word_preview(self, cleanup_temp: bool = False):
+        self._ow_playing = False
+        if hasattr(self, "_ow_timer"):
+            self._ow_timer.stop()
+        if getattr(self, "_ow_player", None) is not None:
+            try:
+                self._ow_player.stop()
+                if cleanup_temp:
+                    from PyQt6.QtCore import QUrl
+                    self._ow_player.setSource(QUrl())
+            except Exception:
+                pass
+        if hasattr(self, "preview_widget") and hasattr(self.preview_widget, "set_override_text"):
+            self.preview_widget.set_override_text(None)
+        if hasattr(self, "btn_ow_play"):
+            self.btn_ow_play.setText("▶ Nghe thử 60s")
+            self.btn_ow_play.setEnabled(True)
+        if hasattr(self, "sld_ow_seek"):
+            self.sld_ow_seek.setValue(0)
+            self.sld_ow_seek.setEnabled(False)
+        if hasattr(self, "lbl_ow_time"):
+            self.lbl_ow_time.setText("0:00 / 1:00")
+        if cleanup_temp and getattr(self, "_ow_temp_wav", ""):
+            try:
+                if os.path.exists(self._ow_temp_wav):
+                    os.unlink(self._ow_temp_wav)
+            except OSError:
+                pass
+            self._ow_temp_wav = ""
+            self._ow_cache_key = None
+
     def closeEvent(self, event):
+        self._stop_one_word_preview(cleanup_temp=True)
         self._save_timer.stop()
         self._save_settings()
         self.frame_pool.clear()

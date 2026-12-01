@@ -42,7 +42,7 @@ def apply_luma_key(img: QImage, threshold: float, tolerance: float, softness: fl
         scaled_img = img.scaled(
             QSize(400, 400),
             Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.FastTransformation,
+            Qt.TransformationMode.SmoothTransformation,
         )
     else:
         scaled_img = img.copy()
@@ -96,7 +96,7 @@ def apply_chroma_key(
         scaled_img = img.scaled(
             QSize(400, 400),
             Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.FastTransformation,
+            Qt.TransformationMode.SmoothTransformation,
         )
     else:
         scaled_img = img.copy()
