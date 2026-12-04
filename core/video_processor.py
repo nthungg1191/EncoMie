@@ -10,8 +10,10 @@ import os
 import re
 import sys
 import json
+import struct
 import random
 import logging
+import threading
 import subprocess
 import shlex
 from pathlib import Path
@@ -439,7 +441,14 @@ def color_to_ass(hex_color: str, opacity: float = 1.0) -> str:
     a = int((1.0 - opacity) * 255)
     return f"&H{a:02X}{b}{g}{r}"
 
-def convert_srt_to_ass(srt_path: str, ass_path: str, style: SubtitleStyle, audio_path: Optional[str] = None):
+def convert_srt_to_ass(
+    srt_path: str,
+    ass_path: str,
+    style: SubtitleStyle,
+    audio_path: Optional[str] = None,
+    video_w: int = 1280,
+    video_h: int = 720,
+):
     import math
     from core.srt_service import SrtService
     from PyQt6.QtGui import QFont, QFontMetrics
@@ -460,11 +469,10 @@ def convert_srt_to_ass(srt_path: str, ass_path: str, style: SubtitleStyle, audio
             f.write("")
         return
 
-    canvas_w = 1280
-    canvas_h = 720
+    canvas_w, canvas_h = compute_subtitle_ref_res(video_w, video_h)
 
     font = QFont(style.font_name)
-    font.setPixelSize(style.font_size)
+    font.setPixelSize(max(6, int(style.font_size)))
     font.setBold(bool(getattr(style, "font_bold", False)))
     font.setItalic(bool(getattr(style, "font_italic", False)))
     fm = QFontMetrics(font)
@@ -476,7 +484,7 @@ def convert_srt_to_ass(srt_path: str, ass_path: str, style: SubtitleStyle, audio
     bg_pad_y = style.bg_padding_y
     bg_radius = style.bg_corner_radius
 
-    max_allowed_w = canvas_w - margin_l - margin_r - 2 * bg_pad_x
+    max_allowed_w = max(50, canvas_w - margin_l - margin_r - 2 * bg_pad_x)
 
     lines_out = []
     lines_out.append("[Script Info]")
@@ -484,6 +492,7 @@ def convert_srt_to_ass(srt_path: str, ass_path: str, style: SubtitleStyle, audio
     lines_out.append(f"PlayResX: {canvas_w}")
     lines_out.append(f"PlayResY: {canvas_h}")
     lines_out.append("WrapStyle: 0")
+    lines_out.append("ScaledBorderAndShadow: yes")
     lines_out.append("")
     
     lines_out.append("[V4+ Styles]")
@@ -499,10 +508,13 @@ def convert_srt_to_ass(srt_path: str, ass_path: str, style: SubtitleStyle, audio
         shadow_val = int(style.shadow_distance)
         shadow_color_ass = color_to_ass(style.shadow_color, style.shadow_opacity)
 
-    bold_flag = -1 if getattr(style, "font_bold", False) else 0
-    italic_flag = -1 if getattr(style, "font_italic", False) else 0
+    is_bold = bool(getattr(style, "font_bold", False))
+    is_italic = bool(getattr(style, "font_italic", False))
+    bold_flag = -1 if is_bold else 0
+    italic_flag = -1 if is_italic else 0
+    ass_font_size = _format_ass_font_size(style.font_size, style.font_name, bold=is_bold, italic=is_italic)
     lines_out.append(
-        f"Style: Default,{style.font_name},{style.font_size},{text_color},&H000000FF,{stroke_color},{shadow_color_ass},"
+        f"Style: Default,{style.font_name},{ass_font_size},{text_color},&H000000FF,{stroke_color},{shadow_color_ass},"
         f"{bold_flag},{italic_flag},0,0,100,100,0,0,1,{outline_val},{shadow_val},7,0,0,0,1"
     )
     
@@ -563,7 +575,7 @@ def convert_srt_to_ass(srt_path: str, ass_path: str, style: SubtitleStyle, audio
         spacing = int(line_h * 0.15)
         n = len(wrapped_lines)
         txt_h = n * line_h + (n - 1) * spacing
-        txt_w = max_lw * 0.93
+        txt_w = max_lw
 
         box_w = txt_w + 2 * bg_pad_x
         box_h = txt_h + 2 * bg_pad_y
@@ -636,7 +648,7 @@ def convert_srt_to_ass(srt_path: str, ass_path: str, style: SubtitleStyle, audio
 
         # 3. Text Lines
         for i, line in enumerate(wrapped_lines):
-            line_w = fm.horizontalAdvance(line) * 0.93
+            line_w = fm.horizontalAdvance(line)
             if h_a == 0.0:
                 lx = bx + bg_pad_x
             elif h_a == 0.5:
@@ -657,11 +669,336 @@ def convert_srt_to_ass(srt_path: str, ass_path: str, style: SubtitleStyle, audio
 # Subtitle rendering — SRT -> ASS pinned to a fixed 1280x720 authoring space
 # ---------------------------------------------------------------------------
 
-# Every subtitle path — this converter, the rounded-box generator
-# convert_srt_to_ass(), and the Edit Sub preview widget — works in this same
-# 1280x720 reference space, so the on-screen preview and the rendered video
-# share one scale. libass then scales this reference to the real output size.
+# Every subtitle path — convert_srt_to_ass_simple(), the rounded-box generator
+# convert_srt_to_ass(), and the Edit Sub preview widget — works in the same
+# height-normalized authoring space (height = 720, width matched to output
+# aspect ratio) so preview and exported video share one exact scale across
+# 720p, 1080p, and 9:16 vertical outputs.
 SUB_REF_W, SUB_REF_H = 1280, 720
+
+_ASS_FONT_RATIO_LOCK = threading.Lock()
+_ASS_FONT_RATIO_CACHE: dict[tuple[str, bool, bool], float] = {}
+_WIN_FONT_REGISTRY_INDEX: Optional[dict[str, str]] = None
+_CUSTOM_FONT_SIGNATURE: Optional[tuple] = None
+_CUSTOM_FONT_RATIO_INDEX: dict[str, float] = {}
+
+
+def compute_subtitle_ref_res(video_w: int, video_h: int) -> tuple[int, int]:
+    """Return normalized subtitle authoring (PlayResX, PlayResY).
+
+    Normalizes height to SUB_REF_H (720) while preserving output aspect ratio:
+      - 1280x720 and 1920x1080 (16:9) -> (1280, 720)
+      - 720x1280 and 1080x1920 (9:16) -> (405, 720)
+    """
+    if video_w <= 0 or video_h <= 0:
+        return SUB_REF_W, SUB_REF_H
+    ref_h = SUB_REF_H
+    ref_w = max(128, int(round(ref_h * (float(video_w) / float(video_h)))))
+    return ref_w, ref_h
+
+
+def _norm_font_key(name: str) -> str:
+    return " ".join((name or "").strip().lower().split())
+
+
+def _parse_sfnt_face(data: bytes, offset: int) -> tuple[Optional[float], set[str], set[str]]:
+    """Parse one SFNT (TTF/OTF) face at `offset` and return (win_cell_ratio, full_names, family_names)."""
+    n_bytes = len(data)
+    if offset < 0 or offset + 12 > n_bytes:
+        return None, set(), set()
+    sfnt_ver = data[offset : offset + 4]
+    if sfnt_ver not in (b"\x00\x01\x00\x00", b"OTTO", b"true", b"typ1"):
+        return None, set(), set()
+    num_tables = struct.unpack_from(">H", data, offset + 4)[0]
+    if num_tables <= 0 or num_tables > 256 or offset + 12 + num_tables * 16 > n_bytes:
+        return None, set(), set()
+
+    tables: dict[bytes, tuple[int, int]] = {}
+    for i in range(num_tables):
+        e_off = offset + 12 + i * 16
+        tag = data[e_off : e_off + 4]
+        t_off, t_len = struct.unpack_from(">II", data, e_off + 8)
+        if t_off + t_len <= n_bytes:
+            tables[tag] = (t_off, t_len)
+
+    upem = 0
+    if b"head" in tables:
+        h_off, h_len = tables[b"head"]
+        if h_len >= 20:
+            upem = struct.unpack_from(">H", data, h_off + 18)[0]
+
+    cell_h = 0
+    if b"OS/2" in tables:
+        o_off, o_len = tables[b"OS/2"]
+        if o_len >= 78:
+            win_asc, win_desc = struct.unpack_from(">HH", data, o_off + 74)
+            if win_asc + win_desc > 0:
+                cell_h = win_asc + win_desc
+    if cell_h <= 0 and b"hhea" in tables:
+        hh_off, hh_len = tables[b"hhea"]
+        if hh_len >= 10:
+            h_asc, h_desc = struct.unpack_from(">hh", data, hh_off + 4)
+            if h_asc - h_desc > 0:
+                cell_h = h_asc - h_desc
+
+    ratio: Optional[float] = None
+    if upem > 0 and cell_h > 0:
+        ratio = max(1.0, min(2.2, cell_h / float(upem)))
+
+    full_names: set[str] = set()
+    family_names: set[str] = set()
+    if b"name" in tables:
+        nm_off, nm_len = tables[b"name"]
+        if nm_len >= 6:
+            count, str_off = struct.unpack_from(">HH", data, nm_off + 2)
+            str_base = nm_off + str_off
+            for j in range(min(count, 512)):
+                rec_pos = nm_off + 6 + j * 12
+                if rec_pos + 12 > nm_off + nm_len:
+                    break
+                plat_id, _enc_id, _lang_id, name_id, length, rel_off = struct.unpack_from(
+                    ">HHHHHH", data, rec_pos
+                )
+                if name_id not in (1, 4, 16) or length <= 0:
+                    continue
+                s_start = str_base + rel_off
+                s_end = s_start + length
+                if s_end > nm_off + nm_len:
+                    continue
+                raw = data[s_start:s_end]
+                try:
+                    if plat_id in (0, 3):
+                        decoded = raw.decode("utf-16-be", errors="ignore")
+                    elif plat_id == 1:
+                        decoded = raw.decode("latin-1", errors="ignore")
+                    else:
+                        continue
+                except Exception:
+                    continue
+                norm = _norm_font_key(decoded)
+                if norm:
+                    if name_id == 4:
+                        full_names.add(norm)
+                    else:
+                        family_names.add(norm)
+    return ratio, full_names, family_names
+
+
+def _read_font_file_faces(path: str) -> list[tuple[Optional[float], set[str], set[str]]]:
+    """Read (win_cell_ratio, full_names, family_names) for all faces in a .ttf/.otf/.ttc file."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return []
+    if len(data) < 12:
+        return []
+    magic = data[:4]
+    if magic == b"ttcf":
+        num_fonts = struct.unpack_from(">I", data, 8)[0]
+        faces = []
+        for k in range(min(num_fonts, 64)):
+            if 12 + (k + 1) * 4 > len(data):
+                break
+            face_off = struct.unpack_from(">I", data, 12 + k * 4)[0]
+            faces.append(_parse_sfnt_face(data, face_off))
+        return faces
+    return [_parse_sfnt_face(data, 0)]
+
+
+def _get_custom_font_ratio_index() -> dict[str, float]:
+    """Build/refresh {normalized_name: ratio} from bundled & user-imported fonts.
+    Must be called while holding `_ASS_FONT_RATIO_LOCK`.
+    """
+    global _CUSTOM_FONT_SIGNATURE, _CUSTOM_FONT_RATIO_INDEX
+    try:
+        from core.app_paths import list_custom_font_files
+        files = list_custom_font_files()
+    except Exception:
+        return {}
+
+    sig_items = []
+    valid_files = []
+    for p in files:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        sig_items.append((str(p), st.st_size, st.st_mtime_ns))
+        valid_files.append(p)
+    sig = tuple(sig_items)
+    if sig == _CUSTOM_FONT_SIGNATURE:
+        return _CUSTOM_FONT_RATIO_INDEX
+
+    # Populate full names (name_id=4) first so multi-weight files (e.g. Foo-Bold.ttf
+    # vs Foo-Regular.ttf) don't let Bold steal the bare family key before Regular.
+    full_idx: dict[str, float] = {}
+    family_idx: dict[str, float] = {}
+    for p in valid_files:
+        for ratio, full_names, family_names in _read_font_file_faces(str(p)):
+            if ratio is None:
+                continue
+            for nm in full_names:
+                full_idx.setdefault(nm, ratio)
+            for nm in family_names:
+                family_idx.setdefault(nm, ratio)
+
+    idx = dict(family_idx)
+    idx.update(full_idx)
+    _CUSTOM_FONT_SIGNATURE = sig
+    _CUSTOM_FONT_RATIO_INDEX = idx
+    _ASS_FONT_RATIO_CACHE.clear()
+    return idx
+
+
+def _get_windows_font_registry_index() -> dict[str, str]:
+    """Read Windows Fonts registry once into {normalized_name: absolute_font_path}."""
+    global _WIN_FONT_REGISTRY_INDEX
+    if _WIN_FONT_REGISTRY_INDEX is not None:
+        return _WIN_FONT_REGISTRY_INDEX
+
+    idx: dict[str, str] = {}
+    if sys.platform != "win32":
+        _WIN_FONT_REGISTRY_INDEX = idx
+        return idx
+
+    try:
+        import winreg
+    except ImportError:
+        _WIN_FONT_REGISTRY_INDEX = idx
+        return idx
+
+    win_fonts_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    user_fonts_dir = os.path.join(
+        os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Windows", "Fonts"
+    )
+    subkey = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                count = winreg.QueryInfoKey(key)[1]
+                for i in range(count):
+                    val_name, val_data, _vtype = winreg.EnumValue(key, i)
+                    if not isinstance(val_data, str) or not val_data.strip():
+                        continue
+                    fpath = os.path.expandvars(val_data.strip())
+                    if not os.path.isabs(fpath):
+                        cand_dirs = (
+                            (user_fonts_dir, win_fonts_dir)
+                            if hive == winreg.HKEY_CURRENT_USER
+                            else (win_fonts_dir,)
+                        )
+                        resolved = None
+                        for d in cand_dirs:
+                            if d:
+                                test_p = os.path.join(d, fpath)
+                                if os.path.isfile(test_p):
+                                    resolved = test_p
+                                    break
+                        if not resolved:
+                            continue
+                        fpath = resolved
+                    elif not os.path.isfile(fpath):
+                        continue
+                    cleaned = re.sub(r"\s*\([^)]*\)\s*$", "", str(val_name)).strip()
+                    for part in cleaned.split("&"):
+                        key_norm = _norm_font_key(part)
+                        if key_norm and key_norm not in idx:
+                            idx[key_norm] = fpath
+        except OSError:
+            continue
+
+    _WIN_FONT_REGISTRY_INDEX = idx
+    return idx
+
+
+def get_ass_font_scale_ratio(font_name: str, bold: bool = False, italic: bool = False) -> float:
+    """Return `(OS/2 usWinAscent + usWinDescent) / unitsPerEm` for `font_name`.
+
+    Qt's `QFont.setPixelSize(S)` sets EM height = S, whereas ASS/libass sets
+    Win32 cell height (`usWinAscent + usWinDescent`) = Fontsize. Multiplying
+    `style.font_size` by this ratio makes libass match Qt Preview 1:1.
+    """
+    norm = _norm_font_key(font_name)
+    if not norm:
+        return 1.15
+
+    cache_key = (norm, bool(bold), bool(italic))
+    with _ASS_FONT_RATIO_LOCK:
+        # Refresh custom-font index BEFORE checking cache so newly imported or
+        # replaced fonts invalidate stale cached/fallback entries immediately.
+        custom_idx = _get_custom_font_ratio_index()
+        if cache_key in _ASS_FONT_RATIO_CACHE:
+            return _ASS_FONT_RATIO_CACHE[cache_key]
+
+        candidates: list[str] = []
+        if bold and italic:
+            candidates.extend([
+                f"{norm} bold italic",
+                f"{norm} bold oblique",
+                f"{norm} bold",
+                f"{norm} italic",
+                norm,
+                f"{norm} regular",
+            ])
+        elif bold:
+            candidates.extend([f"{norm} bold", norm, f"{norm} regular"])
+        elif italic:
+            candidates.extend([f"{norm} italic", f"{norm} oblique", norm, f"{norm} regular"])
+        else:
+            candidates.extend([f"{norm} regular", norm])
+
+        # 1. Bundled Reddit fonts & user-imported fonts
+        for cand in candidates:
+            if cand in custom_idx:
+                ratio = custom_idx[cand]
+                _ASS_FONT_RATIO_CACHE[cache_key] = ratio
+                return ratio
+
+        # 2. Windows system fonts
+        reg_idx = _get_windows_font_registry_index()
+        matched_path = None
+        for cand in candidates:
+            if cand in reg_idx:
+                matched_path = reg_idx[cand]
+                break
+        if matched_path:
+            faces = _read_font_file_faces(matched_path)
+            chosen: Optional[float] = None
+            # Outer loop over priority-ordered `candidates` so `.ttc` collections
+            # pick the exact Bold/Italic face before falling back to Regular.
+            for cand in candidates:
+                for r, full_names, family_names in faces:
+                    if r is not None and (cand in full_names or cand in family_names):
+                        chosen = r
+                        break
+                if chosen is not None:
+                    break
+            if chosen is None:
+                for r, _fn, _fam in faces:
+                    if r is not None:
+                        chosen = r
+                        break
+            if chosen is not None:
+                _ASS_FONT_RATIO_CACHE[cache_key] = chosen
+                return chosen
+
+        # Fallback average for sans-serif fonts if font file cannot be located
+        fallback = 1.15
+        _ASS_FONT_RATIO_CACHE[cache_key] = fallback
+        return fallback
+
+
+def _format_ass_font_size(
+    font_size: float | int,
+    font_name: str,
+    bold: bool = False,
+    italic: bool = False,
+) -> str:
+    """Compute libass Fontsize that matches Qt `setPixelSize(font_size)` 1:1."""
+    ratio = get_ass_font_scale_ratio(font_name, bold=bold, italic=italic)
+    scaled = max(1.0, float(font_size) * ratio)
+    return f"{scaled:.2f}".rstrip("0").rstrip(".")
 
 
 def _ass_escape_text(text: str) -> str:
@@ -707,6 +1044,8 @@ def convert_srt_to_ass_simple(
     ass_path: str,
     style: SubtitleStyle,
     audio_path: Optional[str] = None,
+    video_w: int = SUB_REF_W,
+    video_h: int = SUB_REF_H,
 ) -> None:
     """
     Wrap an SRT into an ASS whose PlayRes is the fixed 1280x720 authoring space,
@@ -765,13 +1104,17 @@ def convert_srt_to_ass_simple(
     margin_r = style.margin_r + style.bg_padding_x
     margin_v = style.margin_v + style.bg_padding_y
 
-    bold_flag = -1 if getattr(style, "font_bold", False) else 0
-    italic_flag = -1 if getattr(style, "font_italic", False) else 0
+    play_res_x, play_res_y = compute_subtitle_ref_res(video_w, video_h)
+    is_bold = bool(getattr(style, "font_bold", False))
+    is_italic = bool(getattr(style, "font_italic", False))
+    bold_flag = -1 if is_bold else 0
+    italic_flag = -1 if is_italic else 0
+    ass_font_size = _format_ass_font_size(style.font_size, style.font_name, bold=is_bold, italic=is_italic)
     lines = [
         "[Script Info]",
         "ScriptType: v4.00+",
-        f"PlayResX: {SUB_REF_W}",
-        f"PlayResY: {SUB_REF_H}",
+        f"PlayResX: {play_res_x}",
+        f"PlayResY: {play_res_y}",
         "WrapStyle: 0",
         "ScaledBorderAndShadow: yes",
         "",
@@ -779,7 +1122,7 @@ def convert_srt_to_ass_simple(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Default,{style.font_name},{style.font_size},{primary},&H000000FF,{outline_col},{back_col},"
+        f"Style: Default,{style.font_name},{ass_font_size},{primary},&H000000FF,{outline_col},{back_col},"
         f"{bold_flag},{italic_flag},0,0,100,100,0,0,{border_style},{outline_w},{shadow_val},{alignment},"
         f"{margin_l},{margin_r},{margin_v},1",
     ]
@@ -792,7 +1135,7 @@ def convert_srt_to_ass_simple(
         dy = style.shadow_distance * math.sin(rad)
         sh_l, sh_r, sh_v = _shadow_layer_margins(alignment, margin_l, margin_r, margin_v, dx, dy)
         lines.append(
-            f"Style: ShadowFX,{style.font_name},{style.font_size},{shadow_col},&H000000FF,&H00000000,&H00000000,"
+            f"Style: ShadowFX,{style.font_name},{ass_font_size},{shadow_col},&H000000FF,&H00000000,&H00000000,"
             f"{bold_flag},{italic_flag},0,0,100,100,0,0,1,0,0,{alignment},{sh_l},{sh_r},{sh_v},1"
         )
         if style.shadow_blur > 0:
@@ -822,8 +1165,7 @@ def _escape_ffmpeg_filter_path(path: str) -> str:
 
 
 def _build_subtitle_filter(srt_path: str, style: SubtitleStyle, video_w: int = 1280, video_h: int = 720) -> str:
-    # video_w/video_h are kept for call-site compatibility but no longer used:
-    # subtitles are always authored in the fixed SUB_REF_W x SUB_REF_H space.
+    """Build FFmpeg `subtitles=...` filter using height-normalized PlayRes matching Preview."""
     if not srt_path or not os.path.exists(srt_path):
         return ""
 
@@ -841,11 +1183,11 @@ def _build_subtitle_filter(srt_path: str, style: SubtitleStyle, video_w: int = 1
         safe = _escape_ffmpeg_filter_path(srt_path)
         return f"subtitles='{safe}'{fontsdir_opt}"
 
-    # Convert the SRT to an ASS pinned to 1280x720 so the rendered subtitle
-    # matches the Edit Sub preview instead of coming out ~2.5x too large.
+    # Convert the SRT to an ASS pinned to the normalized authoring space
+    # (height=720, width matched to aspect ratio) so export matches Preview 1:1.
     ass_path = os.path.splitext(srt_path)[0] + ".auto.ass"
     try:
-        convert_srt_to_ass_simple(srt_path, ass_path, style)
+        convert_srt_to_ass_simple(srt_path, ass_path, style, video_w=video_w, video_h=video_h)
         target = ass_path
     except Exception as exc:
         _dbg(f"[subtitle] SRT->ASS conversion failed ({exc}); using raw SRT")
@@ -1379,12 +1721,18 @@ def render_pair(
                 _progress(10, f"[{pair.index}] Đang đồng bộ phụ đề từng từ theo sóng âm...")
             temp_srt_path = str(temp_dir / f"temp_{pair.index}.ass")
             try:
+                try:
+                    _rw, _rh = (int(x) for x in str(config.resolution).split("x", 1))
+                except Exception:
+                    _rw, _rh = SUB_REF_W, SUB_REF_H
                 if _use_rounded_ass:
                     convert_srt_to_ass(
                         pair.srt_path,
                         temp_srt_path,
                         config.subtitle_style,
                         audio_path=pair.audio_path,
+                        video_w=_rw,
+                        video_h=_rh,
                     )
                 else:
                     convert_srt_to_ass_simple(
@@ -1392,6 +1740,8 @@ def render_pair(
                         temp_srt_path,
                         config.subtitle_style,
                         audio_path=pair.audio_path,
+                        video_w=_rw,
+                        video_h=_rh,
                     )
             except Exception as e:
                 _log(f"Warning: Failed to convert srt to ass: {e}")

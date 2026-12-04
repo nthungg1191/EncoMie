@@ -8,7 +8,10 @@ so the three can't drift to different locations.
 
 import os
 import sys
+import threading
 from pathlib import Path
+
+_BUNDLED_FONT_SYNC_LOCK = threading.Lock()
 
 
 def app_data_dir() -> Path:
@@ -63,6 +66,19 @@ def ensure_bundled_fonts_synced() -> Path:
                 except OSError:
                     pass
     return dst_dir
+    with _BUNDLED_FONT_SYNC_LOCK:
+        dst_dir = get_custom_fonts_dir()
+        src_dir = get_bundled_fonts_dir()
+        if src_dir.is_dir():
+            for src in src_dir.iterdir():
+                if src.is_file() and src.suffix.lower() in FONT_EXTENSIONS:
+                    dst = dst_dir / src.name
+                    try:
+                        if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+                            shutil.copy2(src, dst)
+                    except OSError:
+                        pass
+        return dst_dir
 
 
 def list_custom_font_files() -> list[Path]:
