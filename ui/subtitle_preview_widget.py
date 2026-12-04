@@ -319,11 +319,13 @@ class SubtitlePreviewWidget(QWidget):
     # ------------------------------------------------------------------
 
     def _paint_subtitle(self, p: QPainter, cw: int, ch: int, video_w: int = 1280, video_h: int = 720):
-        """Render subtitles at exact logical target resolution (video_w x video_h)
+        """Render subtitles in the height-normalized authoring space (matching ASS PlayResX x PlayResY)
         and scale smoothly onto (cw x ch) so font size, stroke width, padding, and
-        line wrapping match export proportions without small-canvas rounding drift."""
-        ref_w = float(video_w) if video_w > 0 else 1280.0
-        ref_h = float(video_h) if video_h > 0 else 720.0
+        line wrapping match export proportions across 720p, 1080p, and 9:16 vertical."""
+        from core.video_processor import compute_subtitle_ref_res
+        ref_w_i, ref_h_i = compute_subtitle_ref_res(int(video_w), int(video_h))
+        ref_w = float(ref_w_i)
+        ref_h = float(ref_h_i)
         scale_x = cw / ref_w if ref_w > 0 else 1.0
         scale_y = ch / ref_h if ref_h > 0 else 1.0
         if scale_x <= 0 or scale_y <= 0:
