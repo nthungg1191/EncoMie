@@ -3,6 +3,8 @@ PyQt6 License Dialogs for EncoMie Desktop App.
 Provides activation input dialog and license info status dialog.
 """
 
+from datetime import datetime
+
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QMessageBox, QFrame, QProgressBar
@@ -21,8 +23,30 @@ class ActivateWorker(QThread):
         self.key = key
 
     def run(self):
-        info = self.manager.activate(self.key)
+        try:
+            info = self.manager.activate(self.key)
+        except Exception as exc:
+            info = LicenseInfo(
+                status=LicenseStatus.SERVER_ERROR,
+                raw_data={"error": {"message": str(exc)}},
+            )
         self.finished_signal.emit(info)
+
+
+class _DeactivateWorker(QThread):
+    finished_signal = pyqtSignal(bool)
+
+    def __init__(self, manager: LicenseManager):
+        super().__init__()
+        self.manager = manager
+
+    def run(self):
+        ok = False
+        try:
+            ok = bool(self.manager.deactivate())
+        except Exception:
+            ok = False
+        self.finished_signal.emit(ok)
 
 
 class LicenseWindow(QDialog):
@@ -34,6 +58,8 @@ class LicenseWindow(QDialog):
         super().__init__(parent)
         self.manager = manager
         self.result_info: LicenseInfo | None = None
+        self.activated_info: LicenseInfo | None = None
+        self._worker: ActivateWorker | None = None
         self._init_ui()
 
     def _init_ui(self):
@@ -151,6 +177,8 @@ class LicenseWindow(QDialog):
         layout.addLayout(btn_layout)
 
     def _start_activation(self):
+        if self._worker is not None and self._worker.isRunning():
+            return
         key = self.key_edit.text().strip()
         if not key:
             self.status_lbl.setText("Vui lòng nhập License Key.")
@@ -161,17 +189,25 @@ class LicenseWindow(QDialog):
         self.btn_cancel.setEnabled(False)
         self.progress_bar.setVisible(True)
 
-        self.worker = ActivateWorker(self.manager, key)
-        self.worker.finished_signal.connect(self._on_activation_finished)
-        self.worker.start()
+        self._worker = ActivateWorker(self.manager, key)
+        self.worker = self._worker
+        self._worker.finished_signal.connect(self._on_activation_finished)
+        self._worker.start()
 
     def _on_activation_finished(self, info: LicenseInfo):
+        if self._worker is not None:
+            self._worker.wait(2000)
         self.progress_bar.setVisible(False)
         self.btn_activate.setEnabled(True)
         self.btn_cancel.setEnabled(True)
 
-        if info.status == LicenseStatus.VALID:
+        if info is None:
+            self.status_lbl.setText("Không thể kết nối đến máy chủ xác thực. Vui lòng kiểm tra lại mạng.")
+            return
+
+        if info.is_valid or info.status == LicenseStatus.VALID:
             self.result_info = info
+            self.activated_info = info
             QMessageBox.information(
                 self,
                 "Thành Công",
@@ -185,8 +221,21 @@ class LicenseWindow(QDialog):
         elif info.status == LicenseStatus.SERVER_ERROR:
             self.status_lbl.setText("Không thể kết nối đến máy chủ xác thực. Vui lòng kiểm tra lại mạng.")
         else:
-            msg = info.raw_data.get("error", {}).get("message", "License Key không hợp lệ hoặc đã dùng ở máy khác.")
-            self.status_lbl.setText(msg)
+            raw = info.raw_data if isinstance(getattr(info, "raw_data", None), dict) else {}
+            err_obj = raw.get("error") if isinstance(raw.get("error"), dict) else {}
+            msg = err_obj.get("message") or "License Key không hợp lệ hoặc đã dùng ở máy khác."
+            self.status_lbl.setText(str(msg))
+
+    def reject(self):
+        if self._worker is not None and self._worker.isRunning():
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._worker is not None and self._worker.isRunning():
+            event.ignore()
+            return
+        super().closeEvent(event)
 
 
 class LicenseInfoDialog(QDialog):
@@ -198,6 +247,8 @@ class LicenseInfoDialog(QDialog):
         super().__init__(parent)
         self.manager = manager
         self.info = info
+        self.deactivated = False
+        self._worker: _DeactivateWorker | None = None
         self._init_ui()
 
     def _init_ui(self):
@@ -369,21 +420,23 @@ class LicenseInfoDialog(QDialog):
         layout.addWidget(frame)
 
         btn_lay = QHBoxLayout()
-        btn_deact = QPushButton("Hủy Kích Hoạt Máy", self)
-        btn_deact.setObjectName("btnDeactivate")
-        btn_deact.clicked.connect(self._deactivate)
-        btn_lay.addWidget(btn_deact)
+        self.btn_deact = QPushButton("Hủy Kích Hoạt Máy", self)
+        self.btn_deact.setObjectName("btnDeactivate")
+        self.btn_deact.clicked.connect(self._deactivate)
+        btn_lay.addWidget(self.btn_deact)
 
         btn_lay.addStretch()
 
-        btn_close = QPushButton("Đóng", self)
-        btn_close.setObjectName("btnClose")
-        btn_close.clicked.connect(self.accept)
-        btn_lay.addWidget(btn_close)
+        self.btn_close = QPushButton("Đóng", self)
+        self.btn_close.setObjectName("btnClose")
+        self.btn_close.clicked.connect(self.accept)
+        btn_lay.addWidget(self.btn_close)
 
         layout.addLayout(btn_lay)
 
     def _deactivate(self):
+        if self._worker is not None and self._worker.isRunning():
+            return
         reply = QMessageBox.question(
             self,
             "Xác Nhận Hủy Kích Hoạt",
@@ -391,6 +444,27 @@ class LicenseInfoDialog(QDialog):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply == QMessageBox.StandardButton.Yes:
-            self.manager.deactivate()
-            QMessageBox.information(self, "Đã Hủy", "Bản quyền đã được hủy kích hoạt thành công!")
-            self.accept()
+            self.btn_deact.setEnabled(False)
+            self.btn_close.setEnabled(False)
+            self.btn_deact.setText("Đang hủy kích hoạt...")
+            self._worker = _DeactivateWorker(self.manager)
+            self._worker.finished_signal.connect(self._on_deactivate_finished)
+            self._worker.start()
+
+    def _on_deactivate_finished(self, _ok: bool):
+        if self._worker is not None:
+            self._worker.wait(2000)
+        self.deactivated = True
+        QMessageBox.information(self, "Đã Hủy", "Bản quyền đã được hủy kích hoạt thành công!")
+        self.accept()
+
+    def reject(self):
+        if self._worker is not None and self._worker.isRunning():
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._worker is not None and self._worker.isRunning():
+            event.ignore()
+            return
+        super().closeEvent(event)
