@@ -35,6 +35,7 @@ from ui.theme import (
     spinbox_arrows_qss,
 )
 
+from collections import OrderedDict
 import math
 
 from PyQt6.QtWidgets import (
@@ -471,6 +472,8 @@ class LiveFramePreview(SubtitlePreviewWidget):
     layerCropped = pyqtSignal(int, int, int, int, int)
     bgZoomChanged = pyqtSignal(float)
 
+    _LOGO_IMAGES_MAX = 16
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMouseTracking(True)
@@ -484,7 +487,10 @@ class LiveFramePreview(SubtitlePreviewWidget):
         self._logo_size: int = 100
         self._logo_opacity: float = 0.8
         self._logo_layers = []
-        self._logo_images = {}
+        self._logo_images: OrderedDict[str, QImage] = OrderedDict()
+        self._keyed_logos_cache: dict = {}
+        self._blurred_logos_cache: dict = {}
+        self._graded_logos_cache: dict = {}
         
         self._selected_index = 1
         self._is_crop_mode = False
@@ -543,17 +549,46 @@ class LiveFramePreview(SubtitlePreviewWidget):
         self.update()
 
     def set_logo_layers(self, layers: list):
-        """Set the logo layers and load their images for rendering."""
+        """Set the logo layers, load missing static images, and prune stale caches."""
         self._logo_layers = []
-        import os
-        for layer in layers:
+        active_paths: set[str] = set()
+        for idx, layer in enumerate(layers, start=1):
             self._logo_layers.append(layer)
-            if layer.path and os.path.exists(layer.path):
-                if layer.path not in self._logo_images:
-                    lower_path = layer.path.lower()
-                    if any(lower_path.endswith(ext) for ext in [".png", ".jpg", ".jpeg", ".bmp", ".webp"]):
-                        self._logo_images[layer.path] = QImage(layer.path)
+            path = getattr(layer, "path", "") or ""
+            enabled = bool(getattr(layer, "enabled", False))
+            if enabled and path:
+                active_paths.add(path)
+                if path in self._logo_images:
+                    if isinstance(self._logo_images, OrderedDict):
+                        self._logo_images.move_to_end(path)
+                elif os.path.exists(path):
+                    lower_path = path.lower()
+                    if any(lower_path.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".bmp", ".webp")):
+                        self._logo_images[path] = QImage(path)
+            else:
+                self._clear_layer_effect_caches(idx)
+
+        # Prune caches for removed layer indices
+        max_idx = len(self._logo_layers)
+        for cache in (self._keyed_logos_cache, self._blurred_logos_cache, self._graded_logos_cache):
+            for k in [k for k in cache.keys() if k > max_idx]:
+                cache.pop(k, None)
+
+        # Prune inactive paths and enforce bounded LRU cap on _logo_images
+        for p in [p for p in list(self._logo_images.keys()) if p not in active_paths]:
+            self._logo_images.pop(p, None)
+        while len(self._logo_images) > self._LOGO_IMAGES_MAX:
+            if isinstance(self._logo_images, OrderedDict):
+                self._logo_images.popitem(last=False)
+            else:
+                self._logo_images.pop(next(iter(self._logo_images)), None)
+
         self.update()
+
+    def _clear_layer_effect_caches(self, index: int):
+        self._keyed_logos_cache.pop(index, None)
+        self._blurred_logos_cache.pop(index, None)
+        self._graded_logos_cache.pop(index, None)
 
     def select_layer(self, index: int | None):
         if index is None or (1 <= index <= 5):
@@ -630,84 +665,97 @@ class LiveFramePreview(SubtitlePreviewWidget):
             
         return QRect(int(lx), int(ly), int(layer_w), int(layer_h))
 
-    def _get_processed_logo(self, index: int, img: QImage, layer) -> QImage:
-        if not hasattr(self, "_processed_logos_cache"):
-            self._processed_logos_cache = {}
-            
-        chroma_enabled = getattr(layer, "chroma_key_enabled", False)
-        sim = getattr(layer, "chroma_key_similarity", 0.38)
-        blend = getattr(layer, "chroma_key_blend", 0.08)
-        color = getattr(layer, "chroma_key_color", "#00FF00")
-        spill = getattr(layer, "chroma_key_spill", 0.0)
+    def _get_keyed_logo(self, index: int, img: QImage, layer) -> QImage:
+        """Stage 1: chroma-key or luma-key (mutually exclusive), independent of size/crop."""
+        if img.isNull():
+            return img
+        chroma_enabled = bool(getattr(layer, "chroma_key_enabled", False))
+        luma_enabled = bool(getattr(layer, "luma_key_enabled", False))
 
-        luma_enabled = getattr(layer, "luma_key_enabled", False)
-        luma_t = getattr(layer, "luma_key_threshold", 0.10)
-        luma_o = getattr(layer, "luma_key_tolerance", 0.05)
-        luma_s = getattr(layer, "luma_key_softness", 0.05)
-
-        blur_sigma = float(getattr(layer, "blur", 0.0) or 0.0)
-        cg = getattr(layer, "color_grade", None)
-        cg_key = None
-        if cg is not None and cg.is_active():
-            cg_key = (
-                tuple(tuple(p) for p in cg.curve_m),
-                tuple(tuple(p) for p in cg.curve_r),
-                tuple(tuple(p) for p in cg.curve_g),
-                tuple(tuple(p) for p in cg.curve_b),
-            )
-        
-        crop_t = getattr(layer, "crop_t", 0)
-        crop_b = getattr(layer, "crop_b", 0)
-        crop_l = getattr(layer, "crop_l", 0)
-        crop_r = getattr(layer, "crop_r", 0)
-        size_val = getattr(layer, "size", 100)
-        
-        state_key = (
-            img.cacheKey(), chroma_enabled, sim, blend, color, spill,
-            luma_enabled, luma_t, luma_o, luma_s, blur_sigma, cg_key,
-            crop_t, crop_b, crop_l, crop_r, size_val,
-        )
-        cached = self._processed_logos_cache.get(index)
-        if cached and cached[0] == state_key:
-            return cached[1]
-            
-        # 1. Apply Crop
-        layer_w_virt = size_val
-        layer_h_virt = size_val * (img.height() / float(img.width())) if img.width() > 0 else 100
-        
-        src_l = int(img.width() * (crop_l / float(layer_w_virt))) if layer_w_virt > 0 else 0
-        src_r = int(img.width() * (crop_r / float(layer_w_virt))) if layer_w_virt > 0 else 0
-        src_t = int(img.height() * (crop_t / float(layer_h_virt))) if layer_h_virt > 0 else 0
-        src_b = int(img.height() * (crop_b / float(layer_h_virt))) if layer_h_virt > 0 else 0
-        
-        src_l = max(0, min(img.width() - 10, src_l))
-        src_r = max(0, min(img.width() - src_l - 10, src_r))
-        src_t = max(0, min(img.height() - 10, src_t))
-        src_b = max(0, min(img.height() - src_t - 10, src_b))
-        
-        proc_img = img.copy(src_l, src_t, img.width() - src_l - src_r, img.height() - src_t - src_b)
-        
-        # 2. Apply Chroma Key or Luma Key (mutually exclusive, matching FFmpeg export)
         if chroma_enabled:
-            proc_img = self._apply_chroma_key(proc_img, sim, blend, color, spill)
-        elif luma_enabled:
+            sim = getattr(layer, "chroma_key_similarity", 0.38)
+            blend = getattr(layer, "chroma_key_blend", 0.08)
+            color = getattr(layer, "chroma_key_color", "#00FF00")
+            spill = getattr(layer, "chroma_key_spill", 0.0)
+            sig = ("chroma", img.cacheKey(), sim, blend, color, spill)
+            cached = self._keyed_logos_cache.get(index)
+            if cached and cached[0] == sig:
+                return cached[1]
+            out = self._apply_chroma_key(img, sim, blend, color, spill)
+            self._keyed_logos_cache[index] = (sig, out)
+            return out
+
+        if luma_enabled:
+            luma_t = getattr(layer, "luma_key_threshold", 0.10)
+            luma_o = getattr(layer, "luma_key_tolerance", 0.05)
+            luma_s = getattr(layer, "luma_key_softness", 0.05)
+            sig = ("luma", img.cacheKey(), luma_t, luma_o, luma_s)
+            cached = self._keyed_logos_cache.get(index)
+            if cached and cached[0] == sig:
+                return cached[1]
             from ui.layer_canvas_utils import apply_luma_key
-            proc_img = apply_luma_key(proc_img, luma_t, luma_o, luma_s)
+            out = apply_luma_key(img, luma_t, luma_o, luma_s)
+            self._keyed_logos_cache[index] = (sig, out)
+            return out
 
-        # 3. Apply Blur (scaled proportionally to preview image vs export target width)
-        if blur_sigma > 0.05:
-            from ui.layer_canvas_utils import apply_blur
-            target_w = max(1, int(size_val))
-            scaled_sigma = max(0.2, blur_sigma * (proc_img.width() / float(target_w))) if proc_img.width() < target_w else blur_sigma
-            proc_img = apply_blur(proc_img, scaled_sigma)
+        self._keyed_logos_cache.pop(index, None)
+        return img
 
-        # 4. Apply Color Grading Curves
-        if cg_key is not None:
+    def _get_blurred_logo(self, index: int, img: QImage, layer, orig_w: int = 0) -> QImage:
+        """Stage 2: Gaussian blur scaled proportionally if keyed image was downscaled, independent of size/crop."""
+        blur_sigma = float(getattr(layer, "blur", 0.0) or 0.0)
+        if blur_sigma <= 0.05 or img.isNull():
+            self._blurred_logos_cache.pop(index, None)
+            return img
+
+        if orig_w > 0 and img.width() < orig_w:
+            eff_sigma = max(0.2, blur_sigma * (img.width() / float(orig_w)))
+        else:
+            eff_sigma = blur_sigma
+
+        sig = (img.cacheKey(), round(eff_sigma, 4))
+        cached = self._blurred_logos_cache.get(index)
+        if cached and cached[0] == sig:
+            return cached[1]
+        from ui.layer_canvas_utils import apply_blur
+        out = apply_blur(img, eff_sigma)
+        self._blurred_logos_cache[index] = (sig, out)
+        return out
+
+    def _get_graded_logo(self, index: int, img: QImage, layer) -> QImage:
+        """Stage 3: Tone curves grading, independent of size/crop."""
+        cg = getattr(layer, "color_grade", None)
+        if cg is None or not getattr(cg, "is_active", lambda: False)() or img.isNull():
+            self._graded_logos_cache.pop(index, None)
+            return img
+
+        sig = (
+            img.cacheKey(),
+            tuple(tuple(p) for p in cg.curve_m),
+            tuple(tuple(p) for p in cg.curve_r),
+            tuple(tuple(p) for p in cg.curve_g),
+            tuple(tuple(p) for p in cg.curve_b),
+        )
+        cached = self._graded_logos_cache.get(index)
+        if cached and cached[0] == sig:
+            return cached[1]
+        try:
             from core.color_preview import grade_qimage
-            proc_img = grade_qimage(proc_img, cg)
-            
-        self._processed_logos_cache[index] = (state_key, proc_img)
-        return proc_img
+            out = grade_qimage(img, cg)
+        except Exception:
+            out = img
+        self._graded_logos_cache[index] = (sig, out)
+        return out
+
+    def _get_processed_logo(self, index: int, img: QImage, layer) -> QImage:
+        """Run split cached stages: keyed -> blurred -> graded (crop applied at paint time)."""
+        if img.isNull():
+            return img
+        orig_w = img.width()
+        out = self._get_keyed_logo(index, img, layer)
+        out = self._get_blurred_logo(index, out, layer, orig_w=orig_w)
+        out = self._get_graded_logo(index, out, layer)
+        return out
 
     def _apply_chroma_key(self, img: QImage, similarity: float, blend: float, color: str, spill: float = 0.0) -> QImage:
         from ui.layer_canvas_utils import apply_chroma_key
@@ -1011,36 +1059,71 @@ class LiveFramePreview(SubtitlePreviewWidget):
             crop_b = getattr(layer, "crop_b", 0)
             crop_l = getattr(layer, "crop_l", 0)
             crop_r = getattr(layer, "crop_r", 0)
-            
+
             scale_x = vw / float(self._ws_w) if self._ws_w > 0 else 1.0
             scale_y = vh / float(self._ws_h) if self._ws_h > 0 else 1.0
-            rl = int(crop_l * scale_x)
-            rr = int(crop_r * scale_x)
-            rt = int(crop_t * scale_y)
-            rb = int(crop_b * scale_y)
-            
+
+            layer_w_virt = rect.width() / scale_x if scale_x > 0 else 1.0
+            layer_h_virt = rect.height() / scale_y if scale_y > 0 else 1.0
+
+            frac_l = min(1.0, max(0.0, crop_l / float(layer_w_virt))) if layer_w_virt > 0 else 0.0
+            frac_r = min(1.0, max(0.0, crop_r / float(layer_w_virt))) if layer_w_virt > 0 else 0.0
+            frac_t = min(1.0, max(0.0, crop_t / float(layer_h_virt))) if layer_h_virt > 0 else 0.0
+            frac_b = min(1.0, max(0.0, crop_b / float(layer_h_virt))) if layer_h_virt > 0 else 0.0
+
+            if frac_l + frac_r > 0.9:
+                total = frac_l + frac_r
+                frac_l = (frac_l / total) * 0.9
+                frac_r = (frac_r / total) * 0.9
+            if frac_t + frac_b > 0.9:
+                total = frac_t + frac_b
+                frac_t = (frac_t / total) * 0.9
+                frac_b = (frac_b / total) * 0.9
+
+            rl = int(rect.width() * frac_l)
+            rr = int(rect.width() * frac_r)
+            rt = int(rect.height() * frac_t)
+            rb = int(rect.height() * frac_b)
+
             cropped_rect = QRect(
                 rect.left() + rl,
                 rect.top() + rt,
                 max(10, rect.width() - rl - rr),
-                max(10, rect.height() - rt - rb)
+                max(10, rect.height() - rt - rb),
             )
-            
+
             self._uncropped_layer_rects[idx] = rect
             self._layer_rects[idx] = cropped_rect
-            
+
             p.save()
             if self._is_crop_mode and idx == self._selected_index:
                 p.setPen(QPen(QColor(border_color.red(), border_color.green(), border_color.blue(), 80), 1, Qt.PenStyle.DotLine))
                 p.setBrush(QBrush(QColor(bg_color.red(), bg_color.green(), bg_color.blue(), 15)))
                 p.drawRect(rect)
-                
+
             if has_img:
                 img = self._get_processed_logo(idx, orig_img, layer)
                 if img and not img.isNull():
                     p.save()
                     p.setOpacity(layer.opacity)
-                    p.drawImage(cropped_rect, img)
+                    lw = img.width()
+                    lh = img.height()
+                    src_l = int(lw * frac_l)
+                    src_r = int(lw * frac_r)
+                    src_t = int(lh * frac_t)
+                    src_b = int(lh * frac_b)
+                    if lw > 10:
+                        src_l = max(0, min(lw - 10, src_l))
+                        src_r = max(0, min(lw - src_l - 10, src_r))
+                    else:
+                        src_l = src_r = 0
+                    if lh > 10:
+                        src_t = max(0, min(lh - 10, src_t))
+                        src_b = max(0, min(lh - src_t - 10, src_b))
+                    else:
+                        src_t = src_b = 0
+                    source_rect = QRect(src_l, src_t, max(1, lw - src_l - src_r), max(1, lh - src_t - src_b))
+                    p.drawImage(cropped_rect, img, source_rect)
                     p.restore()
             else:
                 p.fillRect(
@@ -1082,20 +1165,7 @@ class LiveFramePreview(SubtitlePreviewWidget):
         uncropped_rect = self._uncropped_layer_rects.get(self._selected_index)
         if self._is_crop_mode and uncropped_rect:
             p.save()
-            layer = self._logo_layers[self._selected_index - 1]
-            scale_x = vw / float(self._ws_w) if self._ws_w > 0 else 1.0
-            scale_y = vh / float(self._ws_h) if self._ws_h > 0 else 1.0
-            rl = int(layer.crop_l * scale_x)
-            rr = int(layer.crop_r * scale_x)
-            rt = int(layer.crop_t * scale_y)
-            rb = int(layer.crop_b * scale_y)
-            
-            self._crop_rect = QRect(
-                uncropped_rect.left() + rl,
-                uncropped_rect.top() + rt,
-                uncropped_rect.width() - rl - rr,
-                uncropped_rect.height() - rt - rb
-            )
+            self._crop_rect = QRect(self._layer_rects.get(self._selected_index, uncropped_rect))
             
             p.setClipRect(uncropped_rect)
             p.fillRect(uncropped_rect, QColor(0, 0, 0, 100))
@@ -1324,6 +1394,7 @@ class SubtitleStyleEditor(QWidget):
         self._presets = {}  # user-saved presets
         self._one_word_locked = True  # unlocked when Pro license is confirmed
         self._pending_one_word_enabled = False
+        self._loading = False
         self._build_ui()
 
     def set_one_word_locked(self, locked: bool):
@@ -1375,21 +1446,26 @@ class SubtitleStyleEditor(QWidget):
         """1-click apply the Reddit-style One-Word Impact visual preset."""
         if self._one_word_locked:
             return
-        self._select_font_family("Anton")
-        self._spn_size.setValue(88)
-        if hasattr(self, "_btn_bold"):
-            self._btn_bold.setChecked(True)
-        if hasattr(self, "_btn_italic"):
-            self._btn_italic.setChecked(False)
-        self._btn_font_color.set_color("#FFFFFF")
-        self._btn_stroke_color.set_color("#000000")
-        self._spn_stroke_width.setValue(8.0)
-        self._sw_stroke.setChecked(True)
-        self._sw_bg.setChecked(False)
-        self._sw_shadow.setChecked(False)
-        self._set_alignment_button(5)
-        self._spn_margin_v.setValue(40)
-        self._sw_one_word.setChecked(True)
+        self._loading = True
+        try:
+            self._select_font_family("Anton")
+            self._spn_size.setValue(88)
+            if hasattr(self, "_btn_bold"):
+                self._btn_bold.setChecked(True)
+            if hasattr(self, "_btn_italic"):
+                self._btn_italic.setChecked(False)
+            self._btn_font_color.set_color("#FFFFFF")
+            self._btn_stroke_color.set_color("#000000")
+            self._spn_stroke_width.setValue(8.0)
+            self._sw_stroke.setChecked(True)
+            self._sw_bg.setChecked(False)
+            self._sw_shadow.setChecked(False)
+            self._set_alignment_button(5)
+            self._spn_margin_v.setValue(40)
+            self._sw_one_word.setChecked(True)
+            self._sync_one_word_ui()
+        finally:
+            self._loading = False
         self._on_changed()
 
     # ------------------------------------------------------------------
@@ -1449,46 +1525,51 @@ class SubtitleStyleEditor(QWidget):
         self._preview.reload_srt(srt_file)
 
     def load_from_style(self, style: SubtitleStylePreset):
-        self._preset_name = style.name
-        self._select_font_family(style.font_name)
-        self._spn_size.setValue(style.font_size)
-        if hasattr(self, "_btn_bold"):
-            self._btn_bold.setChecked(bool(getattr(style, "font_bold", False)))
-        if hasattr(self, "_btn_italic"):
-            self._btn_italic.setChecked(bool(getattr(style, "font_italic", False)))
-        self._btn_font_color.set_color(style.font_color)
-        self._btn_stroke_color.set_color(style.stroke_color)
-        self._spn_stroke_width.setValue(style.stroke_width)
-        self._sw_stroke.setChecked(style.stroke_enabled)
-        self._btn_bg_color.set_color(style.bg_color)
-        self._spn_bg_opacity.setValue(int(style.bg_opacity * 100))
-        self._spn_bg_pad_x.setValue(style.bg_padding_x)
-        self._spn_bg_pad_y.setValue(style.bg_padding_y)
-        self._spn_bg_radius.setValue(style.bg_corner_radius)
-        self._sw_bg.setChecked(style.bg_enabled)
-        self._btn_shadow_color.set_color(style.shadow_color)
-        self._spn_shadow_opacity.setValue(int(style.shadow_opacity * 100))
-        self._spn_shadow_angle.setValue(int(style.shadow_angle))
-        self._spn_shadow_dist.setValue(int(style.shadow_distance))
-        self._spn_shadow_blur.setValue(int(style.shadow_blur))
-        self._sw_shadow.setChecked(style.shadow_enabled)
-        self._set_alignment_button(style.alignment)
-        self._spn_margin_v.setValue(style.margin_v)
-        self._spn_margin_l.setValue(style.margin_l)
-        self._spn_margin_r.setValue(style.margin_r)
-        if hasattr(self, "_sw_one_word"):
-            want_ow = bool(getattr(style, "one_word_enabled", False))
-            self._pending_one_word_enabled = want_ow if self._one_word_locked else False
-            self._sw_one_word.setChecked(want_ow and not self._one_word_locked)
-            max_w = max(1, min(3, int(getattr(style, "one_word_max_words", 1))))
-            c_idx = self._cmb_one_word_max.findData(max_w)
-            if c_idx >= 0:
-                self._cmb_one_word_max.setCurrentIndex(c_idx)
-            self._chk_one_word_upper.setChecked(bool(getattr(style, "one_word_uppercase", True)))
-            self._chk_one_word_strip.setChecked(bool(getattr(style, "one_word_strip_punct", True)))
-            self._chk_one_word_sync.setChecked(bool(getattr(style, "one_word_audio_sync", True)))
-            self._sync_one_word_ui()
+        self._loading = True
+        try:
+            self._preset_name = style.name
+            self._select_font_family(style.font_name)
+            self._spn_size.setValue(style.font_size)
+            if hasattr(self, "_btn_bold"):
+                self._btn_bold.setChecked(bool(getattr(style, "font_bold", False)))
+            if hasattr(self, "_btn_italic"):
+                self._btn_italic.setChecked(bool(getattr(style, "font_italic", False)))
+            self._btn_font_color.set_color(style.font_color)
+            self._btn_stroke_color.set_color(style.stroke_color)
+            self._spn_stroke_width.setValue(style.stroke_width)
+            self._sw_stroke.setChecked(style.stroke_enabled)
+            self._btn_bg_color.set_color(style.bg_color)
+            self._spn_bg_opacity.setValue(int(style.bg_opacity * 100))
+            self._spn_bg_pad_x.setValue(style.bg_padding_x)
+            self._spn_bg_pad_y.setValue(style.bg_padding_y)
+            self._spn_bg_radius.setValue(style.bg_corner_radius)
+            self._sw_bg.setChecked(style.bg_enabled)
+            self._btn_shadow_color.set_color(style.shadow_color)
+            self._spn_shadow_opacity.setValue(int(style.shadow_opacity * 100))
+            self._spn_shadow_angle.setValue(int(style.shadow_angle))
+            self._spn_shadow_dist.setValue(int(style.shadow_distance))
+            self._spn_shadow_blur.setValue(int(style.shadow_blur))
+            self._sw_shadow.setChecked(style.shadow_enabled)
+            self._set_alignment_button(style.alignment)
+            self._spn_margin_v.setValue(style.margin_v)
+            self._spn_margin_l.setValue(style.margin_l)
+            self._spn_margin_r.setValue(style.margin_r)
+            if hasattr(self, "_sw_one_word"):
+                want_ow = bool(getattr(style, "one_word_enabled", False))
+                self._pending_one_word_enabled = want_ow if self._one_word_locked else False
+                self._sw_one_word.setChecked(want_ow and not self._one_word_locked)
+                max_w = max(1, min(3, int(getattr(style, "one_word_max_words", 1))))
+                c_idx = self._cmb_one_word_max.findData(max_w)
+                if c_idx >= 0:
+                    self._cmb_one_word_max.setCurrentIndex(c_idx)
+                self._chk_one_word_upper.setChecked(bool(getattr(style, "one_word_uppercase", True)))
+                self._chk_one_word_strip.setChecked(bool(getattr(style, "one_word_strip_punct", True)))
+                self._chk_one_word_sync.setChecked(bool(getattr(style, "one_word_audio_sync", True)))
+                self._sync_one_word_ui()
+        finally:
+            self._loading = False
         self._refresh_preview()
+        self.style_changed.emit(self.get_style())
 
     # ------------------------------------------------------------------
     # UI builder
@@ -2393,6 +2474,8 @@ class SubtitleStyleEditor(QWidget):
     # ------------------------------------------------------------------
 
     def _on_changed(self):
+        if getattr(self, "_loading", False):
+            return
         self._refresh_preview()
         self.style_changed.emit(self.get_style())
 

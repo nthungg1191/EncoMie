@@ -6,7 +6,7 @@ outside the box (or right-click it) to delete it. The two end points stay on
 the left/right edges but move vertically.
 """
 from PyQt6.QtWidgets import QWidget, QSizePolicy
-from PyQt6.QtCore import Qt, QPointF, QRectF, QSize, pyqtSignal
+from PyQt6.QtCore import Qt, QPointF, QRectF, QSize, QTimer, pyqtSignal
 from PyQt6.QtGui import QPainter, QColor, QPen, QPainterPath, QImage
 
 from core.curves import sample_curve
@@ -33,6 +33,11 @@ class CurveEditor(QWidget):
         self._drag = None            # index of point being dragged
         self._locked = False
         self._hist = {}              # channel -> list[256] normalised 0..1
+        self._emit_pending = False
+        self._throttle = QTimer(self)
+        self._throttle.setSingleShot(True)
+        self._throttle.setInterval(35)
+        self._throttle.timeout.connect(self._flush_changed)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
         self.setAutoFillBackground(False)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -78,6 +83,7 @@ class CurveEditor(QWidget):
             w, h = small.width(), small.height()
             bpl = small.bytesPerLine()
             bins = {c: [0] * 256 for c in ("m", "r", "g", "b")}
+            buf = None
             try:
                 ptr = small.bits()
                 ptr.setsize(small.sizeInBytes())
@@ -95,6 +101,9 @@ class CurveEditor(QWidget):
                 self._hist = {}
                 self.update()
                 return
+            finally:
+                if buf is not None:
+                    buf.release()
             for c, arr in bins.items():
                 peak = max(arr[1:255]) if any(arr[1:255]) else 1
                 self._hist[c] = [min(1.0, v / peak) for v in arr]
@@ -104,15 +113,28 @@ class CurveEditor(QWidget):
         self._locked = locked
         self.setEnabled(not locked)
 
+    def _emit_changed_now(self):
+        self._emit_pending = False
+        if self._throttle.isActive():
+            self._throttle.stop()
+        self.changed.emit()
+
+    def _flush_changed(self):
+        if self._throttle.isActive():
+            self._throttle.stop()
+        if self._emit_pending:
+            self._emit_pending = False
+            self.changed.emit()
+
     def reset_channel(self):
         self._curves[self._channel] = _identity()
         self.update()
-        self.changed.emit()
+        self._emit_changed_now()
 
     def reset_all(self):
         self._curves = {c: _identity() for c in ("m", "r", "g", "b")}
         self.update()
-        self.changed.emit()
+        self._emit_changed_now()
 
     # -- geometry ------------------------------------------------------
     def _box(self):
@@ -142,7 +164,7 @@ class CurveEditor(QWidget):
                 if e.button() == Qt.MouseButton.RightButton and 0 < i < len(pts) - 1:
                     del pts[i]
                     self.update()
-                    self.changed.emit()
+                    self._emit_changed_now()
                     return
                 self._drag = i
                 return
@@ -157,7 +179,7 @@ class CurveEditor(QWidget):
                 pts[i] = [x, vy]
                 self._drag = i
                 self.update()
-                self.changed.emit()
+                self._emit_changed_now()
                 return
         idx = 0
         while idx < len(pts) and pts[idx][0] < vx:
@@ -165,7 +187,7 @@ class CurveEditor(QWidget):
         pts.insert(idx, [vx, vy])
         self._drag = idx
         self.update()
-        self.changed.emit()
+        self._emit_changed_now()
 
     def mouseMoveEvent(self, e):
         if self._locked or self._drag is None:
@@ -183,17 +205,24 @@ class CurveEditor(QWidget):
             hi = pts[i + 1][0] - 0.02
             pts[i] = [max(lo, min(hi, vx)), vy]
         self.update()
-        self.changed.emit()
+        self._emit_pending = True
+        if not self._throttle.isActive():
+            self._throttle.start()
 
     def mouseReleaseEvent(self, e):
+        deleted = False
         if self._drag is not None and 0 < self._drag < len(self._curves[self._channel]) - 1:
             y = e.position().y()
             x0, y0, s = self._box()
             if y < y0 - 24 or y > y0 + s + 24:
                 del self._curves[self._channel][self._drag]
                 self.update()
-                self.changed.emit()
+                deleted = True
         self._drag = None
+        if deleted:
+            self._emit_changed_now()
+        else:
+            self._flush_changed()
 
     # -- paint -----------------------------------------------------
     def paintEvent(self, _e):

@@ -89,6 +89,15 @@ class VideoLayoutPreview(QWidget):
     def set_layer_image(self, index: int, img: QImage | None):
         if img is None or img.isNull():
             self._layer_images.pop(index, None)
+            for cache_attr in (
+                "_keyed_images_cache",
+                "_luma_keyed_images_cache",
+                "_blurred_images_cache",
+                "_graded_images_cache",
+            ):
+                cache = getattr(self, cache_attr, None)
+                if isinstance(cache, dict):
+                    cache.pop(index, None)
         else:
             self._layer_images[index] = img
         self.update()
@@ -260,8 +269,8 @@ class VideoLayoutPreview(QWidget):
             radius = getattr(cfg, "radius", 0)
 
             # Scale factor for virtual units
-            scale_x = vw / 400.0
-            scale_y = vh / 225.0
+            scale_x = vw / float(self._ws_w) if self._ws_w > 0 else 1.0
+            scale_y = vh / float(self._ws_h) if self._ws_h > 0 else 1.0
             
             # Uncropped virtual dimensions
             layer_w_virt = rect.width() / scale_x if scale_x > 0 else 1.0
@@ -389,8 +398,8 @@ class VideoLayoutPreview(QWidget):
             p.save()
             # Setup crop box geometry based on current crop values
             cfg = self._configs.get(self._selected_index)
-            scale_x = vw / 400.0
-            scale_y = vh / 225.0
+            scale_x = vw / float(self._ws_w) if self._ws_w > 0 else 1.0
+            scale_y = vh / float(self._ws_h) if self._ws_h > 0 else 1.0
 
             layer_w_virt = uncropped_rect.width() / scale_x if scale_x > 0 else 1.0
             layer_h_virt = uncropped_rect.height() / scale_y if scale_y > 0 else 1.0

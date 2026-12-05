@@ -186,6 +186,7 @@ class VideoLayerConfigWidget(QWidget):
         super().__init__(parent)
         self.index = index
         self.chroma_key_color = "#00FF00"
+        self._loading = False
         self._init_ui()
 
 
@@ -628,6 +629,8 @@ class VideoLayerConfigWidget(QWidget):
             self.row_speed_widget.setVisible(is_video)
 
     def _on_changed(self):
+        if getattr(self, "_loading", False):
+            return
         self._refresh_section_badges()
         self.changed.emit()
 
@@ -722,62 +725,67 @@ class VideoLayerConfigWidget(QWidget):
         self.color_panel.set_histogram_image(img)
 
     def set_config(self, cfg_obj: ImageLayerConfig):
-        """Populates the widget values from a config object."""
-        self.chk_enabled.setChecked(cfg_obj.enabled)
-        
-        idx = getattr(cfg_obj, "source_type", -1)
-        if idx == -1:
-            if cfg_obj.path == "Video nền":
-                idx = 0
-            elif cfg_obj.path == "Theo danh sách chạy" or not cfg_obj.path:
-                idx = 1
+        """Populates the widget values from a config object (emits at most one changed signal)."""
+        self._loading = True
+        try:
+            self.chk_enabled.setChecked(cfg_obj.enabled)
+
+            idx = getattr(cfg_obj, "source_type", -1)
+            if idx == -1:
+                if cfg_obj.path == "Video nền":
+                    idx = 0
+                elif cfg_obj.path == "Theo danh sách chạy" or not cfg_obj.path:
+                    idx = 1
+                else:
+                    idx = 2
+
+            self.cmb_source_type.setCurrentIndex(idx)
+            if idx == 2:
+                self.edit_path.setText(cfg_obj.path)
             else:
-                idx = 2
-                
-        self.cmb_source_type.setCurrentIndex(idx)
-        if idx == 2:
-            self.edit_path.setText(cfg_obj.path)
-        else:
-            self.edit_path.clear()
+                self.edit_path.clear()
 
-        # Config to Combo position mapping
-        config_to_combo = {4: 0, 0: 1, 1: 2, 2: 3, 3: 4}
-        self.cmb_pos.blockSignals(True)
-        self.cmb_pos.setCurrentIndex(config_to_combo.get(cfg_obj.position, 0))
-        self.cmb_pos.blockSignals(False)
+            # Config to Combo position mapping
+            config_to_combo = {4: 0, 0: 1, 1: 2, 2: 3, 3: 4}
+            self.cmb_pos.blockSignals(True)
+            self.cmb_pos.setCurrentIndex(config_to_combo.get(cfg_obj.position, 0))
+            self.cmb_pos.blockSignals(False)
 
-        self.spn_size.setValue(cfg_obj.size)
-        self.spn_opacity.setValue(int(getattr(cfg_obj, "opacity", 1.0) * 100))
-        self.spn_blur.setValue(getattr(cfg_obj, "blur", 0.0))
-        self.spn_margin_t.setValue(cfg_obj.margin_t)
-        self.spn_margin_b.setValue(cfg_obj.margin_b)
-        self.spn_margin_l.setValue(cfg_obj.margin_l)
-        self.spn_margin_r.setValue(cfg_obj.margin_r)
+            self.spn_size.setValue(cfg_obj.size)
+            self.spn_opacity.setValue(int(getattr(cfg_obj, "opacity", 1.0) * 100))
+            self.spn_blur.setValue(getattr(cfg_obj, "blur", 0.0))
+            self.spn_margin_t.setValue(cfg_obj.margin_t)
+            self.spn_margin_b.setValue(cfg_obj.margin_b)
+            self.spn_margin_l.setValue(cfg_obj.margin_l)
+            self.spn_margin_r.setValue(cfg_obj.margin_r)
 
-        self.spn_crop_t.setValue(getattr(cfg_obj, "crop_t", 0))
-        self.spn_crop_b.setValue(getattr(cfg_obj, "crop_b", 0))
-        self.spn_crop_l.setValue(getattr(cfg_obj, "crop_l", 0))
-        self.spn_crop_r.setValue(getattr(cfg_obj, "crop_r", 0))
-        self.set_crop_mode_checked(getattr(cfg_obj, "crop_mode", False))
-        self.spn_speed.setValue(getattr(cfg_obj, "speed", 100))
-        
-        self.chk_chroma_enabled.setChecked(getattr(cfg_obj, "chroma_key_enabled", False))
-        self.spn_chroma_sim.setValue(getattr(cfg_obj, "chroma_key_similarity", 0.38))
-        self.spn_chroma_blend.setValue(getattr(cfg_obj, "chroma_key_blend", 0.08))
-        self.set_chroma_color(getattr(cfg_obj, "chroma_key_color", "#00FF00"))
-        self.spn_chroma_spill.setValue(getattr(cfg_obj, "chroma_key_spill", 0.0))
-        self.chroma_params_frame.setVisible(self.chk_chroma_enabled.isChecked())
+            self.spn_crop_t.setValue(getattr(cfg_obj, "crop_t", 0))
+            self.spn_crop_b.setValue(getattr(cfg_obj, "crop_b", 0))
+            self.spn_crop_l.setValue(getattr(cfg_obj, "crop_l", 0))
+            self.spn_crop_r.setValue(getattr(cfg_obj, "crop_r", 0))
+            self.set_crop_mode_checked(getattr(cfg_obj, "crop_mode", False))
+            self.spn_speed.setValue(getattr(cfg_obj, "speed", 100))
 
-        self.chk_luma_enabled.setChecked(getattr(cfg_obj, "luma_key_enabled", False))
-        self.spn_luma_threshold.setValue(getattr(cfg_obj, "luma_key_threshold", 0.10))
-        self.spn_luma_tolerance.setValue(getattr(cfg_obj, "luma_key_tolerance", 0.05))
-        self.spn_luma_softness.setValue(getattr(cfg_obj, "luma_key_softness", 0.05))
-        self.luma_params_frame.setVisible(self.chk_luma_enabled.isChecked())
+            self.chk_chroma_enabled.setChecked(getattr(cfg_obj, "chroma_key_enabled", False))
+            self.spn_chroma_sim.setValue(getattr(cfg_obj, "chroma_key_similarity", 0.38))
+            self.spn_chroma_blend.setValue(getattr(cfg_obj, "chroma_key_blend", 0.08))
+            self.set_chroma_color(getattr(cfg_obj, "chroma_key_color", "#00FF00"))
+            self.spn_chroma_spill.setValue(getattr(cfg_obj, "chroma_key_spill", 0.0))
+            self.chroma_params_frame.setVisible(self.chk_chroma_enabled.isChecked())
 
-        self.color_panel.set_config(getattr(cfg_obj, "color_grade", None))
+            self.chk_luma_enabled.setChecked(getattr(cfg_obj, "luma_key_enabled", False))
+            self.spn_luma_threshold.setValue(getattr(cfg_obj, "luma_key_threshold", 0.10))
+            self.spn_luma_tolerance.setValue(getattr(cfg_obj, "luma_key_tolerance", 0.05))
+            self.spn_luma_softness.setValue(getattr(cfg_obj, "luma_key_softness", 0.05))
+            self.luma_params_frame.setVisible(self.chk_luma_enabled.isChecked())
+
+            self.color_panel.set_config(getattr(cfg_obj, "color_grade", None))
+        finally:
+            self._loading = False
 
         self._update_speed_visibility()
         self._refresh_section_badges()
+        self.changed.emit()
 
     def set_chroma_color(self, color_hex: str):
         self.chroma_key_color = color_hex

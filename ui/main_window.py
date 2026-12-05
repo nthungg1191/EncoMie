@@ -6,10 +6,12 @@ Layout (3-panel horizontal):
   Right  — render settings + FFmpeg log + render controls
 """
 
+import atexit
 import json
 import os
 import random
 import sys
+import threading
 from pathlib import Path
 
 # Ensure project root is on the path whether this file is run directly
@@ -31,6 +33,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, pyqtSignal, QRunnable, QThreadPool, QObject, QTimer
 from PyQt6.QtGui import QColor, QImage, QKeySequence
 
+from core.version import APP_VERSION
 from core.video_processor import RenderConfig, SubtitleStyle, FilePair, build_pairs
 from core.worker import RenderWorker
 from core.subtitle_model import SubtitleStylePreset
@@ -45,16 +48,40 @@ from ui.flow_layout import FlowWidget, StackedField
 from ui.spinbox_behavior import install_spinbox_behavior
 from utils import settings as cfg
 from utils.gpu_detect import check_ffmpeg, check_ffprobe
-from core.license_manager import LicenseManager, LicenseStatus
+from core.license_manager import LicenseManager, LicenseStatus, LicenseInfo
 from license.license_window import LicenseWindow, LicenseInfoDialog
 from core.security import is_debugger_present, scan_suspicious_processes
 
-if getattr(sys, 'frozen', False):
-    EXPORT_PATH = Path(sys.executable).parent / "selections.json"
-    DEBUG_LOG_PATH = Path(sys.executable).parent / "debug_ui.log"
-else:
-    EXPORT_PATH = Path(__file__).parent.parent / "selections.json"
-    DEBUG_LOG_PATH = Path(__file__).parent.parent / "debug_ui.log"
+
+def _resolve_data_file(filename: str) -> Path:
+    """Resolve portable-with-APPDATA-fallback path for writable user data files."""
+    try:
+        from core.app_paths import resolve_writable_data_file
+        return Path(resolve_writable_data_file(filename))
+    except Exception:
+        try:
+            from core.app_paths import is_frozen_build
+            _frozen = is_frozen_build()
+        except Exception:
+            _frozen = bool(getattr(sys, "frozen", False))
+        if _frozen:
+            base = Path(sys.executable).parent
+            try:
+                import tempfile
+                with tempfile.TemporaryFile(dir=base):
+                    pass
+                return base / filename
+            except OSError:
+                try:
+                    from core.app_paths import app_data_dir
+                    return app_data_dir() / filename
+                except Exception:
+                    return base / filename
+        return Path(__file__).parent.parent / filename
+
+
+EXPORT_PATH = _resolve_data_file("selections.json")
+DEBUG_LOG_PATH = _resolve_data_file("debug_ui.log")
 
 CODECS = [
     ("H.265 HEVC — GPU (NVENC)", "hevc_nvenc"),
@@ -71,6 +98,168 @@ from ui.media_widgets import (
     _extract_video_frame,
 )
 
+_AUDIO_ONLY_EXTS = (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".wma")
+
+_OW_TEMP_WAV_PATHS: set[str] = set()
+
+
+def _cleanup_ow_temp_wavs():
+    for path in list(_OW_TEMP_WAV_PATHS):
+        try:
+            if path and os.path.exists(path):
+                os.unlink(path)
+        except OSError:
+            pass
+    _OW_TEMP_WAV_PATHS.clear()
+
+
+atexit.register(_cleanup_ow_temp_wavs)
+
+
+class _DepsCheckSignals(QObject):
+    done = pyqtSignal(bool, bool)
+
+
+class _DepsCheckTask(QRunnable):
+    """Off-thread FFmpeg/FFprobe availability check (never blocks UI thread)."""
+
+    def __init__(self):
+        super().__init__()
+        self.signals = _DepsCheckSignals()
+
+    def run(self):
+        try:
+            has_ffmpeg = bool(check_ffmpeg())
+            has_ffprobe = bool(check_ffprobe())
+        except Exception:
+            has_ffmpeg = False
+            has_ffprobe = False
+        try:
+            self.signals.done.emit(has_ffmpeg, has_ffprobe)
+        except RuntimeError:
+            pass
+
+
+class _OwPrepSignals(QObject):
+    ready = pyqtSignal(int, object)
+    failed = pyqtSignal(int, str)
+
+
+class _OwPrepTask(QRunnable):
+    """Off-thread One-Word 60s preview alignment & WAV extraction."""
+
+    def __init__(
+        self,
+        seq: int,
+        audio_path: str,
+        srt_path: str,
+        max_words: int,
+        audio_sync: bool,
+        need_cues: bool,
+        cues_key,
+        need_wav: bool,
+        wav_path: str,
+        wav_key,
+        cancel_event=None,
+    ):
+        super().__init__()
+        self.seq = seq
+        self.audio_path = audio_path
+        self.srt_path = srt_path
+        self.max_words = max_words
+        self.audio_sync = audio_sync
+        self.need_cues = need_cues
+        self.cues_key = cues_key
+        self.need_wav = need_wav
+        self.wav_path = wav_path
+        self.wav_key = wav_key
+        self.cancel_event = cancel_event
+        self.signals = _OwPrepSignals()
+
+    def _is_cancelled(self) -> bool:
+        return bool(self.cancel_event is not None and self.cancel_event.is_set())
+
+    def run(self):
+        created_wav = ""
+        try:
+            from core.word_aligner import align_entries_to_words, extract_preview_audio_wav
+
+            if self._is_cancelled():
+                return
+
+            cues = None
+            starts = None
+            if self.need_cues:
+                entries = SrtService.parse(self.srt_path)
+                aligned = align_entries_to_words(
+                    entries,
+                    audio_path=self.audio_path,
+                    max_words=self.max_words,
+                    uppercase=False,  # format live so user can toggle ALL CAPS / punct mid-playback
+                    strip_punct=False,
+                    audio_sync=self.audio_sync,
+                    max_duration_s=60.0,
+                    cancel_check=self._is_cancelled,
+                )
+                if self._is_cancelled():
+                    return
+                cues = [(e.start_ms(), e.end_ms(), e.text) for e in aligned]
+                starts = [c[0] for c in cues]
+
+            out_wav = self.wav_path
+            if self.need_wav:
+                if self._is_cancelled():
+                    return
+                import tempfile
+                fd, created_wav = tempfile.mkstemp(prefix=f"encomie_ow60_{self.seq}_", suffix=".wav")
+                os.close(fd)
+                _OW_TEMP_WAV_PATHS.add(created_wav)
+                out_wav = created_wav
+                if not extract_preview_audio_wav(self.audio_path, out_wav, duration_s=60.0):
+                    raise RuntimeError("FFmpeg không thể trích xuất 60 giây âm thanh xem trước.")
+                if self._is_cancelled():
+                    try:
+                        if os.path.exists(created_wav):
+                            os.unlink(created_wav)
+                    except OSError:
+                        pass
+                    _OW_TEMP_WAV_PATHS.discard(created_wav)
+                    return
+
+            try:
+                self.signals.ready.emit(
+                    self.seq,
+                    {
+                        "cues": cues,
+                        "starts": starts,
+                        "cues_key": self.cues_key if self.need_cues else None,
+                        "wav_path": out_wav,
+                        "wav_key": self.wav_key if self.need_wav else None,
+                        "created_wav": created_wav,
+                    },
+                )
+            except RuntimeError:
+                if created_wav:
+                    try:
+                        if os.path.exists(created_wav):
+                            os.unlink(created_wav)
+                    except OSError:
+                        pass
+                    _OW_TEMP_WAV_PATHS.discard(created_wav)
+        except Exception as exc:
+            if created_wav:
+                try:
+                    if os.path.exists(created_wav):
+                        os.unlink(created_wav)
+                except OSError:
+                    pass
+                _OW_TEMP_WAV_PATHS.discard(created_wav)
+            if not self._is_cancelled():
+                try:
+                    self.signals.failed.emit(self.seq, str(exc))
+                except RuntimeError:
+                    pass
+
 
 class _BgProbeSignals(QObject):
     suspicious_proc = pyqtSignal(str)
@@ -80,41 +269,67 @@ class _BgProbeSignals(QObject):
 class _BgProbeTask(QRunnable):
     """Off-thread anti-tamper scan (kept off the UI thread)."""
 
-    def __init__(self, want_scan: bool = True):
+    def __init__(self, want_scan: bool = True, shutdown_event: threading.Event | None = None):
         super().__init__()
         self.want_scan = want_scan
+        self._shutdown_event = shutdown_event
         self.signals = _BgProbeSignals()
 
     def run(self):
         if not self.want_scan:
             return
+        if self._shutdown_event is not None and self._shutdown_event.is_set():
+            return
         try:
             if is_debugger_present():
-                self.signals.debugger.emit()
+                if self._shutdown_event is None or not self._shutdown_event.is_set():
+                    self.signals.debugger.emit()
                 return
             proc = scan_suspicious_processes()
-            if proc:
+            if proc and (self._shutdown_event is None or not self._shutdown_event.is_set()):
                 self.signals.suspicious_proc.emit(proc)
         except Exception:
             pass
 
 
 class _LicenseCheckSignals(QObject):
-    result = pyqtSignal(object)  # LicenseInfo
+    result = pyqtSignal(object, int)  # (LicenseInfo, license_epoch)
 
 
 class _LicenseCheckTask(QRunnable):
-    """Off-thread periodic licence verification (does a network round-trip)."""
+    """Off-thread licence verification (never blocks the UI thread)."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        manager: LicenseManager | None = None,
+        force_refresh: bool = False,
+        epoch: int = 0,
+        shutdown_event: threading.Event | None = None,
+    ):
         super().__init__()
+        self.manager = manager
+        self.force_refresh = force_refresh
+        self.epoch = epoch
+        self._shutdown_event = shutdown_event
         self.signals = _LicenseCheckSignals()
 
     def run(self):
+        if self._shutdown_event is not None and self._shutdown_event.is_set():
+            return
+        info = None
         try:
-            from core.license_manager import LicenseManager
-            self.signals.result.emit(LicenseManager().check_license())
-        except Exception:
+            mgr = self.manager if self.manager is not None else LicenseManager()
+            info = mgr.check_license(force_refresh=self.force_refresh)
+        except Exception as exc:
+            info = LicenseInfo(
+                status=LicenseStatus.SERVER_ERROR,
+                raw_data={"error": {"message": str(exc)}},
+            )
+        if self._shutdown_event is not None and self._shutdown_event.is_set():
+            return
+        try:
+            self.signals.result.emit(info, self.epoch)
+        except RuntimeError:
             pass
 
 
@@ -139,6 +354,7 @@ class MainWindow(QMainWindow):
         self._presets: list[SubtitleStylePreset] = []
         self._active_preset: SubtitleStylePreset | None = None
         self._timing_undo: dict[str, list[SubtitleEntry]] = {}  # path → original entries
+        self._loading_state: bool = False
         self.logo_layers: list[VideoLayerConfigWidget] = []
         self.frame_pool = QThreadPool()
         self.frame_pool.setMaxThreadCount(2)
@@ -154,6 +370,14 @@ class MainWindow(QMainWindow):
         self._save_timer.setSingleShot(True)
         self._save_timer.timeout.connect(self._save_settings)
 
+        self._closing: bool = False
+        self._shutdown_event = threading.Event()
+        self._license_info: LicenseInfo | None = None
+        self._license_epoch: int = 0
+        self._render_auth_pending: bool = False
+        self._license_info_pending: bool = False
+        self._license_dialog_open: bool = False
+        self._mandatory_license_pending: bool = False
         self.license_manager = LicenseManager()
 
         # Background timer drives the periodic anti-tamper scan off the UI thread.
@@ -176,6 +400,7 @@ class MainWindow(QMainWindow):
         self._license_timer.start()
 
         self._build_ui()
+        self._apply_theme()
         install_spinbox_behavior(self)
         self._create_menu_bar()
         self._apply_saved_settings()
@@ -189,13 +414,20 @@ class MainWindow(QMainWindow):
     def _kick_bg_probe(self, scan: bool = True):
         if not scan:
             return
-        task = _BgProbeTask(want_scan=scan)
+        task = _BgProbeTask(want_scan=scan, shutdown_event=self._shutdown_event)
         task.signals.debugger.connect(self._on_security_violation_debugger)
         task.signals.suspicious_proc.connect(self._on_security_violation_proc)
         self._bg_pool.start(task)
 
     def _kick_license_check(self):
-        task = _LicenseCheckTask()
+        if getattr(self, "_closing", False):
+            return
+        task = _LicenseCheckTask(
+            self.license_manager,
+            force_refresh=False,
+            epoch=self._license_epoch,
+            shutdown_event=self._shutdown_event,
+        )
         task.signals.result.connect(self._on_periodic_license_result)
         self._bg_pool.start(task)
 
@@ -213,22 +445,75 @@ class MainWindow(QMainWindow):
             f"Phát hiện công cụ can thiệp '{proc}' đang hoạt động trên hệ thống.\nỨng dụng sẽ ngắt ngay lập tức!")
         sys.exit(0)
 
-    def _on_periodic_license_result(self, info):
-        if info is None:
+    def _handle_security_violation_info(self, info: LicenseInfo):
+        for timer_attr in ("_bg_probe_timer", "_license_timer"):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None:
+                timer.stop()
+        if getattr(self, "_ow_playing", False) or getattr(self, "_ow_preparing", False):
+            self._stop_one_word_preview()
+        if self._worker and self._worker.isRunning():
+            self._worker.abort()
+        raw = info.raw_data if isinstance(getattr(info, "raw_data", None), dict) else {}
+        err_obj = raw.get("error") if isinstance(raw.get("error"), dict) else {}
+        err_msg = err_obj.get(
+            "message",
+            "Cảnh báo bảo mật: Phát hiện công cụ can thiệp hoặc gian lận hệ thống.",
+        )
+        QMessageBox.critical(
+            self,
+            "Cảnh Báo Bảo Mật (Security Alert)",
+            f"Ứng dụng từ chối hoạt động:\n{err_msg}",
+        )
+        sys.exit(0)
+
+    def _on_periodic_license_result(self, info, epoch: int | None = None):
+        if getattr(self, "_closing", False) or info is None:
+            return
+        if epoch is not None and epoch != getattr(self, "_license_epoch", 0):
+            return
+        if info.status == LicenseStatus.SERVER_ERROR:
+            self._log_debug("Periodic license check encountered SERVER_ERROR; keeping current offline state.")
             return
         self._license_info = info
         self._apply_entitlements_to_ui(info)
-        if info.status in [LicenseStatus.EXPIRED, LicenseStatus.REVOKED, LicenseStatus.SECURITY_VIOLATION]:
-            QMessageBox.warning(
-                self, "Bản Quyền Hết Hạn",
-                "Thời hạn bản quyền ứng dụng EncoMie của bạn đã kết thúc.\nVui lòng kích hoạt key mới để tiếp tục sử dụng.")
-            self._show_license_window(mandatory=True)
+        if hasattr(self, "_update_license_badge"):
+            self._update_license_badge(info)
+        if info.status == LicenseStatus.SECURITY_VIOLATION:
+            self._handle_security_violation_info(info)
+            return
+        if info.status in (
+            LicenseStatus.EXPIRED,
+            LicenseStatus.REVOKED,
+            LicenseStatus.INVALID,
+            LicenseStatus.NOT_FOUND,
+        ):
+            if getattr(self, "_ow_playing", False) or getattr(self, "_ow_preparing", False):
+                self._stop_one_word_preview()
+            if self._worker and self._worker.isRunning():
+                self._worker.abort()
+            if getattr(self, "_license_dialog_open", False):
+                self._mandatory_license_pending = True
+            else:
+                if info.status == LicenseStatus.REVOKED:
+                    warn_msg = "Bản quyền ứng dụng EncoMie của bạn đã bị thu hồi.\nVui lòng kích hoạt key mới để tiếp tục sử dụng."
+                elif info.status == LicenseStatus.EXPIRED:
+                    warn_msg = "Thời hạn bản quyền ứng dụng EncoMie của bạn đã kết thúc.\nVui lòng kích hoạt key mới để tiếp tục sử dụng."
+                else:
+                    warn_msg = "Bản quyền ứng dụng EncoMie không còn hợp lệ.\nVui lòng kích hoạt lại key để tiếp tục sử dụng."
+                QMessageBox.warning(self, "Bản Quyền Hết Hạn / Không Hợp Lệ", warn_msg)
+                self._show_license_window(mandatory=True)
 
     def _guard_license_active(self) -> bool:
-        """Pre-action security guard before running batch render or core tasks."""
+        """Synchronous pre-action security guard (kept as fallback for direct callers/tests)."""
         info = self.license_manager.check_license(force_refresh=True)
         self._license_info = info
         self._apply_entitlements_to_ui(info)
+        if hasattr(self, "_update_license_badge"):
+            self._update_license_badge(info)
+        if info.status == LicenseStatus.SECURITY_VIOLATION:
+            self._handle_security_violation_info(info)
+            return False
         if not info.is_valid:
             QMessageBox.warning(
                 self,
@@ -240,20 +525,34 @@ class MainWindow(QMainWindow):
         return True
 
     def _check_license_on_startup(self):
-        info = self.license_manager.check_license()
+        if getattr(self, "_closing", False):
+            return
+        task = _LicenseCheckTask(
+            self.license_manager,
+            force_refresh=False,
+            epoch=self._license_epoch,
+            shutdown_event=self._shutdown_event,
+        )
+        task.signals.result.connect(self._on_startup_license_result)
+        self._bg_pool.start(task)
+
+    def _on_startup_license_result(self, info, epoch: int | None = None):
+        if getattr(self, "_closing", False) or info is None:
+            return
+        if epoch is not None and epoch != getattr(self, "_license_epoch", 0):
+            return
+        if info.status == LicenseStatus.SERVER_ERROR:
+            self._log_debug("Startup license check encountered SERVER_ERROR.")
+            return
         self._license_info = info
         self._apply_entitlements_to_ui(info)
+        if hasattr(self, "_update_license_badge"):
+            self._update_license_badge(info)
         if info.status == LicenseStatus.SECURITY_VIOLATION:
-            err_msg = info.raw_data.get("error", {}).get("message", "Cảnh báo bảo mật: Phát hiện công cụ can thiệp hoặc gian lận hệ thống.")
-            QMessageBox.critical(
-                self,
-                "Cảnh Báo Bảo Mật (Security Alert)",
-                f"Ứng dụng từ chối hoạt động:\n{err_msg}"
-            )
-            sys.exit(0)
+            self._handle_security_violation_info(info)
         elif info.status == LicenseStatus.NOT_FOUND:
             self._show_license_window(mandatory=True)
-        elif info.status in [LicenseStatus.EXPIRED, LicenseStatus.REVOKED, LicenseStatus.INVALID]:
+        elif info.status in (LicenseStatus.EXPIRED, LicenseStatus.REVOKED, LicenseStatus.INVALID):
             QMessageBox.warning(
                 self,
                 "Bản Quyền Hết Hạn / Không Hợp Lệ",
@@ -342,36 +641,146 @@ class MainWindow(QMainWindow):
             self,
             "Giới Thiệu EncoMie Pro",
             "<b>EncoMie Pro - Enterprise Commercial Video Suite</b><br>"
-            "Phiên bản: <b>v1.5.1 Pro</b><br>"
+            f"Phiên bản: <b>v{APP_VERSION} Pro</b><br>"
             "Core Render: FFmpeg GPU Acceleration Engine<br>"
             "License: Cloudflare Global D1 Worker Engine 2026<br>"
 
         )
 
     def _show_license_window(self, mandatory=False):
+        if not mandatory and getattr(self, "_render_auth_pending", False):
+            return
+        if getattr(self, "_license_dialog_open", False):
+            if mandatory:
+                self._mandatory_license_pending = True
+            return
+        self._license_dialog_open = True
         if mandatory:
             self.setDisabled(True)
+
+        prev_info = getattr(self, "_license_info", None)
+        prev_key = getattr(prev_info, "key", "") if prev_info is not None else ""
+        prev_plan = getattr(prev_info, "plan", "") if prev_info is not None else ""
 
         try:
             dlg = LicenseWindow(self.license_manager, self)
             res = dlg.exec()
-            info = self.license_manager.check_license()
+            activated_info = getattr(dlg, "activated_info", None) or getattr(dlg, "result_info", None)
 
-            if mandatory and (res != QDialog.DialogCode.Accepted or not info.is_valid):
-                QMessageBox.critical(
-                    self,
-                    "Truy Cập Bị Từ Chối",
-                    "Bản quyền ứng dụng của bạn chưa được kích hoạt hoặc đã hết hạn.\nỨng dụng sẽ tự động thoát."
-                )
-                sys.exit(0)
+            if res == QDialog.DialogCode.Accepted and activated_info is not None and getattr(activated_info, "is_valid", False):
+                self._license_epoch += 1
+                self._mandatory_license_pending = False
+                self._license_info = activated_info
+                self._apply_entitlements_to_ui(self._license_info)
+                if hasattr(self, "_update_license_badge"):
+                    self._update_license_badge(self._license_info)
+                new_key = getattr(activated_info, "key", "")
+                new_plan = getattr(activated_info, "plan", "")
+                if (prev_key and new_key != prev_key) or (prev_plan and new_plan != prev_plan):
+                    if self._worker and self._worker.isRunning():
+                        self._worker.abort()
+            elif mandatory:
+                if res != QDialog.DialogCode.Accepted:
+                    QMessageBox.critical(
+                        self,
+                        "Truy Cập Bị Từ Chối",
+                        "Bản quyền ứng dụng của bạn chưa được kích hoạt hoặc đã hết hạn.\nỨng dụng sẽ tự động thoát."
+                    )
+                    sys.exit(0)
+                info = self.license_manager.check_license()
+                self._license_info = info
+                self._apply_entitlements_to_ui(self._license_info)
+                if hasattr(self, "_update_license_badge"):
+                    self._update_license_badge(self._license_info)
+                if not info.is_valid:
+                    QMessageBox.critical(
+                        self,
+                        "Truy Cập Bị Từ Chối",
+                        "Bản quyền ứng dụng của bạn chưa được kích hoạt hoặc đã hết hạn.\nỨng dụng sẽ tự động thoát."
+                    )
+                    sys.exit(0)
+                self._mandatory_license_pending = False
         finally:
+            self._license_dialog_open = False
             if mandatory and hasattr(self, "setEnabled"):
                 self.setEnabled(True)
+            if (
+                getattr(self, "_mandatory_license_pending", False)
+                and not getattr(self, "_closing", False)
+                and not getattr(getattr(self, "_license_info", None), "is_valid", False)
+            ):
+                self._mandatory_license_pending = False
+                QTimer.singleShot(0, lambda: self._show_license_window(mandatory=True))
 
     def _show_license_info(self):
-        info = self.license_manager.check_license()
-        dlg = LicenseInfoDialog(self.license_manager, info, self)
-        dlg.exec()
+        if getattr(self, "_closing", False):
+            return
+        if getattr(self, "_render_auth_pending", False) or getattr(self, "_license_dialog_open", False):
+            return
+        cached_info = getattr(self, "_license_info", None)
+        if cached_info is not None and cached_info.status != LicenseStatus.SERVER_ERROR:
+            self._open_license_info_dialog(cached_info)
+            return
+        if getattr(self, "_license_info_pending", False):
+            return
+        self._license_info_pending = True
+        task = _LicenseCheckTask(
+            self.license_manager,
+            force_refresh=False,
+            epoch=self._license_epoch,
+            shutdown_event=self._shutdown_event,
+        )
+        task.signals.result.connect(self._on_license_info_fetched)
+        self._bg_pool.start(task)
+
+    def _on_license_info_fetched(self, info, epoch: int | None = None):
+        self._license_info_pending = False
+        if getattr(self, "_closing", False):
+            return
+        if epoch is not None and epoch != getattr(self, "_license_epoch", 0):
+            return
+        if getattr(self, "_render_auth_pending", False) or getattr(self, "_license_dialog_open", False):
+            return
+        if info is None:
+            info = LicenseInfo(status=LicenseStatus.SERVER_ERROR)
+        if info.status != LicenseStatus.SERVER_ERROR:
+            self._license_info = info
+            self._apply_entitlements_to_ui(info)
+            if hasattr(self, "_update_license_badge"):
+                self._update_license_badge(info)
+        self._open_license_info_dialog(info)
+
+    def _open_license_info_dialog(self, info: LicenseInfo):
+        if getattr(self, "_license_dialog_open", False):
+            return
+        self._license_dialog_open = True
+        deactivated = False
+        try:
+            dlg = LicenseInfoDialog(self.license_manager, info, self)
+            dlg.exec()
+            deactivated = bool(getattr(dlg, "deactivated", False))
+        finally:
+            self._license_dialog_open = False
+
+        if deactivated:
+            self._license_epoch += 1
+            self._mandatory_license_pending = False
+            if getattr(self, "_ow_playing", False) or getattr(self, "_ow_preparing", False):
+                self._stop_one_word_preview()
+            if self._worker and self._worker.isRunning():
+                self._worker.abort()
+            self._license_info = LicenseInfo(status=LicenseStatus.NOT_FOUND)
+            self._apply_entitlements_to_ui(self._license_info)
+            if hasattr(self, "_update_license_badge"):
+                self._update_license_badge(self._license_info)
+            self._show_license_window(mandatory=True)
+        elif (
+            getattr(self, "_mandatory_license_pending", False)
+            and not getattr(self, "_closing", False)
+            and not getattr(getattr(self, "_license_info", None), "is_valid", False)
+        ):
+            self._mandatory_license_pending = False
+            self._show_license_window(mandatory=True)
 
     def _log_debug(self, message: str):
         if not os.environ.get("ENCOMIE_DEBUG"):
@@ -432,11 +841,6 @@ class MainWindow(QMainWindow):
         self.layer_tab_widget.tabBar().setExpanding(True)
         self.layer_tab_widget.tabBar().setUsesScrollButtons(False)
         self.layer_tab_widget.tabBar().setElideMode(Qt.TextElideMode.ElideNone)
-        self.layer_tab_widget.setStyleSheet(
-            "QTabWidget::pane { border: 1px solid #26282e; border-radius: 4px; background: #18191c; }"
-            "QTabBar::tab { font-size: 10.5px; font-weight: 600; padding: 4px 10px; background: #131417; color: #9499a6; border: 1px solid #26282e; }"
-            "QTabBar::tab:selected { background: #18191c; color: #e5993e; border-bottom: 2px solid #e5993e; }"
-        )
         self.logo_layers = []
         for i in range(1, 6):
             ctrl = VideoLayerConfigWidget(i)
@@ -446,17 +850,17 @@ class MainWindow(QMainWindow):
             self.logo_layers.append(ctrl)
             self.layer_tab_widget.addTab(ctrl, f"L{i}")
             self.layer_tab_widget.setTabToolTip(i - 1, f"Layer {i}")
+        self.layer_tab_widget.setStyleSheet(
+            "QTabWidget::pane { border: 1px solid #26282e; border-radius: 4px; background: #18191c; }"
+            "QTabBar::tab { font-size: 10.5px; font-weight: 600; padding: 4px 10px; background: #131417; color: #9499a6; border: 1px solid #26282e; }"
+            "QTabBar::tab:selected { background: #18191c; color: #e5993e; border-bottom: 2px solid #e5993e; }"
+        )
         self.layer_tab_widget.currentChanged.connect(self._on_logo_tab_changed)
 
         self.video_tab_widget = QTabWidget()
         self.video_tab_widget.tabBar().setExpanding(True)
         self.video_tab_widget.tabBar().setUsesScrollButtons(False)
         self.video_tab_widget.tabBar().setElideMode(Qt.TextElideMode.ElideNone)
-        self.video_tab_widget.setStyleSheet(
-            "QTabWidget::pane { border: 1px solid #26282e; border-radius: 4px; background: #18191c; }"
-            "QTabBar::tab { font-size: 10.5px; font-weight: 600; padding: 4px 10px; background: #131417; color: #9499a6; border: 1px solid #26282e; }"
-            "QTabBar::tab:selected { background: #18191c; color: #e5993e; border-bottom: 2px solid #e5993e; }"
-        )
         self.video_layer_widgets = []
         for i in range(1, 6):
             widget = VideoLayerConfigWidget(i)
@@ -466,6 +870,11 @@ class MainWindow(QMainWindow):
             self.video_layer_widgets.append(widget)
             self.video_tab_widget.addTab(widget, f"L{i}")
             self.video_tab_widget.setTabToolTip(i - 1, f"Layer {i}")
+        self.video_tab_widget.setStyleSheet(
+            "QTabWidget::pane { border: 1px solid #26282e; border-radius: 4px; background: #18191c; }"
+            "QTabBar::tab { font-size: 10.5px; font-weight: 600; padding: 4px 10px; background: #131417; color: #9499a6; border: 1px solid #26282e; }"
+            "QTabBar::tab:selected { background: #18191c; color: #e5993e; border-bottom: 2px solid #e5993e; }"
+        )
         self.video_tab_widget.currentChanged.connect(self._on_video_tab_changed)
 
         # --- 3-panel horizontal splitter ---
@@ -492,7 +901,6 @@ class MainWindow(QMainWindow):
 
         root_lay.addWidget(splitter, 1)
 
-        self._apply_theme()
         self.statusBar().showMessage("Sẵn sàng")
 
     # ---- Left panel ----
@@ -779,6 +1187,9 @@ class MainWindow(QMainWindow):
         self._ow_temp_wav: str = ""
         self._ow_duration_ms: int = 60000
         self._ow_playing: bool = False
+        self._ow_preparing: bool = False
+        self._ow_prep_seq: int = 0
+        self._ow_last_time_str: str = ""
 
         viewer_lay.addWidget(self.middle_sub_container)
 
@@ -806,17 +1217,21 @@ class MainWindow(QMainWindow):
 
     def _on_style_changed(self, style: SubtitleStylePreset):
         """Sync style changes from style_panel to preview_widget."""
+        if getattr(self, "_loading_state", False):
+            return
         if hasattr(self, "preview_widget"):
             self.preview_widget.set_style(style)
         ow_on = bool(getattr(style, "one_word_enabled", False))
         if hasattr(self, "ow_preview_bar"):
             self.ow_preview_bar.setVisible(ow_on)
-            if not ow_on and getattr(self, "_ow_playing", False):
+            if not ow_on and (getattr(self, "_ow_playing", False) or getattr(self, "_ow_preparing", False)):
                 self._stop_one_word_preview()
         self._active_preset = None
 
     def _on_resolution_changed(self):
         """Sync resolution changes to video_layout_preview, preview_widget, and top Live Monitor label."""
+        if getattr(self, "_loading_state", False):
+            return
         full_text = self.cmb_resolution.currentText()
         if hasattr(self, "lbl_viewport_res"):
             self.lbl_viewport_res.setText(full_text.split(" ")[0])
@@ -834,21 +1249,25 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 print(f"[DEBUG] Error setting target resolution on previews: {e}")
 
-    def _on_bg_zoom_changed(self, val: float):
+    def _on_bg_zoom_changed(self, val: float, save: bool = True):
+        if getattr(self, "_loading_state", False):
+            return
         if hasattr(self, "video_layout_preview"):
             self.video_layout_preview.set_bg_zoom(val)
         if hasattr(self, "preview_widget"):
             if hasattr(self.preview_widget, "set_bg_zoom"):
                 self.preview_widget.set_bg_zoom(val)
-        if hasattr(self, "_save_timer"):
+        if save and hasattr(self, "_save_timer"):
             self._save_timer.start(1000)
 
-    def _on_bg_blur_changed(self, val: float):
+    def _on_bg_blur_changed(self, val: float, save: bool = True):
+        if getattr(self, "_loading_state", False):
+            return
         if hasattr(self, "video_layout_preview") and hasattr(self.video_layout_preview, "set_bg_blur"):
             self.video_layout_preview.set_bg_blur(val)
         if hasattr(self, "preview_widget") and hasattr(self.preview_widget, "set_bg_blur"):
             self.preview_widget.set_bg_blur(val)
-        if hasattr(self, "_save_timer"):
+        if save and hasattr(self, "_save_timer"):
             self._save_timer.start(1000)
 
     def _on_preview_bg_zoom_changed(self, val: float):
@@ -859,6 +1278,8 @@ class MainWindow(QMainWindow):
             self._on_bg_zoom_changed(val)
 
     def _on_logo_settings_changed(self):
+        if getattr(self, "_loading_state", False):
+            return
         self._update_logo_preview_frames()
 
     def _apply_entitlements_to_ui(self, info):
@@ -873,14 +1294,14 @@ class MainWindow(QMainWindow):
                 ow_locked = not ent.one_word_caption
                 self.style_panel.set_one_word_locked(ow_locked)
                 if ow_locked:
-                    if getattr(self, "_ow_playing", False):
+                    if getattr(self, "_ow_playing", False) or getattr(self, "_ow_preparing", False):
                         self._stop_one_word_preview()
                     if hasattr(self, "ow_preview_bar"):
                         self.ow_preview_bar.setVisible(False)
         except Exception as exc:
             self._log_debug(f"Entitlement UI sync failed: {exc}")
 
-    def _update_logo_preview_frames(self):
+    def _update_logo_preview_frames(self, save: bool = True):
         if not hasattr(self, "preview_widget") or not hasattr(self, "logo_layers") or not self.logo_layers:
             return
             
@@ -920,27 +1341,31 @@ class MainWindow(QMainWindow):
             ctrl.set_curve_histogram(layer_img)
 
         self.preview_widget.set_logo_layers(configs)
-        self._save_timer.start(1000)
+        if save and not getattr(self, "_loading_state", False):
+            self._save_timer.start(1000)
 
     def _get_logo_preview_frame(self, path):
         if not path or not os.path.exists(path):
+            return None
+        lower_path = path.lower()
+        if lower_path.endswith(_AUDIO_ONLY_EXTS):
             return None
         if not hasattr(self, "_video_frame_cache"):
             self._video_frame_cache = {}
         if path in self._video_frame_cache:
             return self._video_frame_cache[path]
-            
-        lower_path = path.lower()
-        if any(lower_path.endswith(ext) for ext in [".png", ".jpg", ".jpeg", ".bmp", ".webp"]):
+
+        if any(lower_path.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".bmp", ".webp")):
             img = QImage(path)
             if not img.isNull():
                 self._add_frame_to_cache(path, img)
                 return self._video_frame_cache[path]
-                
+            return None
+
         # Asynchronous extraction for videos to prevent UI freezing
         if path in self.running_extractions:
             return None
-            
+
         self.running_extractions.add(path)
         task = FrameExtractTask(path)
         task.signals.loaded.connect(self._on_logo_frame_loaded)
@@ -948,17 +1373,17 @@ class MainWindow(QMainWindow):
         return None
 
     def _on_logo_frame_loaded(self, path: str, image: QImage):
-        if path in self.running_extractions:
-            self.running_extractions.remove(path)
+        self.running_extractions.discard(path)
+        if getattr(self, "_closing", False):
+            return
         if image and not image.isNull():
             self._add_frame_to_cache(path, image)
-            self._update_logo_preview_frames()
+            self._update_logo_preview_frames(save=False)
 
     def _build_right_panel(self) -> QWidget:
         from ui.icons import get_icon
         panel = QWidget()
         panel.setMinimumWidth(360)
-        panel.setStyleSheet("background-color: #18191c; border-left: 1px solid #26282e;")
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
@@ -1437,6 +1862,7 @@ class MainWindow(QMainWindow):
         self.inspector_tab_widget.addTab(tab_export_page, "Cài đặt xuất")
 
         lay.addWidget(self.inspector_tab_widget, 1)
+        panel.setStyleSheet("background-color: #18191c; border-left: 1px solid #26282e;")
         return panel
 
     # ------------------------------------------------------------------
@@ -1448,240 +1874,258 @@ class MainWindow(QMainWindow):
         self._apply_workspace_state(s)
 
     def _apply_workspace_state(self, s: dict):
-        self._unchecked_audio_files = set(s.get("unchecked_audio_files", []))
-        self._unchecked_video_files = set(s.get("unchecked_video_files", []))
+        self._loading_state = True
+        try:
+            self._unchecked_audio_files = set(s.get("unchecked_audio_files", []))
+            self._unchecked_video_files = set(s.get("unchecked_video_files", []))
 
-        saved_bg_files = s.get("bg_files", [])
-        if isinstance(saved_bg_files, list) and saved_bg_files:
-            self.pick_bg.set_selected_files(saved_bg_files)
-            self._log_debug(f"Restored {len(saved_bg_files)} saved background videos")
-        else:
-            self.pick_bg.set_value(s.get("bg_folder", ""))
-        self.pick_output.set_value(s.get("output_folder", ""))
+            saved_bg_files = s.get("bg_files", [])
+            if isinstance(saved_bg_files, list) and saved_bg_files:
+                self.pick_bg.set_selected_files(saved_bg_files)
+                self._log_debug(f"Restored {len(saved_bg_files)} saved background videos")
+            else:
+                self.pick_bg.set_value(s.get("bg_folder", ""))
+            self.pick_output.set_value(s.get("output_folder", ""))
 
-        # Restore Edit Video Folder paths and selected files
-        self.pick_vid_src.set_value(s.get("vid_src_folder", ""))
-        vid_src_files = s.get("vid_src_files", [])
-        if isinstance(vid_src_files, list) and vid_src_files:
-            self.pick_vid_src.set_selected_files(vid_src_files)
-            self._log_debug(f"Restored {len(vid_src_files)} video source files")
-        
-        self.pick_vid_bg.set_value(s.get("vid_bg_folder", ""))
-        vid_bg_files = s.get("vid_bg_files", [])
-        if isinstance(vid_bg_files, list) and vid_bg_files:
-            self.pick_vid_bg.set_selected_files(vid_bg_files)
-            self._log_debug(f"Restored {len(vid_bg_files)} video background files")
+            # Restore Edit Video Folder paths and selected files
+            self.pick_vid_src.set_value(s.get("vid_src_folder", ""))
+            vid_src_files = s.get("vid_src_files", [])
+            if isinstance(vid_src_files, list) and vid_src_files:
+                self.pick_vid_src.set_selected_files(vid_src_files)
+                self._log_debug(f"Restored {len(vid_src_files)} video source files")
 
-        saved_audio_files = s.get("audio_files", [])
-        if isinstance(saved_audio_files, list) and saved_audio_files:
-            self.pick_audio.set_selected_files(saved_audio_files)
-            self._log_debug(f"Restored {len(saved_audio_files)} saved audio files")
+            self.pick_vid_bg.set_value(s.get("vid_bg_folder", ""))
+            vid_bg_files = s.get("vid_bg_files", [])
+            if isinstance(vid_bg_files, list) and vid_bg_files:
+                self.pick_vid_bg.set_selected_files(vid_bg_files)
+                self._log_debug(f"Restored {len(vid_bg_files)} video background files")
 
-        saved_srt_files = s.get("srt_files", [])
-        if isinstance(saved_srt_files, list) and saved_srt_files:
-            self.pick_srt.set_selected_files(saved_srt_files)
-            self._log_debug(f"Restored {len(saved_srt_files)} saved SRT files")
+            saved_audio_files = s.get("audio_files", [])
+            if isinstance(saved_audio_files, list) and saved_audio_files:
+                self.pick_audio.set_selected_files(saved_audio_files)
+                self._log_debug(f"Restored {len(saved_audio_files)} saved audio files")
 
-        # Load subtitle style from saved settings
-        preset = SubtitleStylePreset(
-            name="Restored",
-            font_name=s.get("font_name", "Arial"),
-            font_size=s.get("font_size", 40),
-            font_bold=bool(s.get("font_bold", False)),
-            font_italic=bool(s.get("font_italic", False)),
-            font_color=s.get("font_color", "#FFFFFF"),
-            stroke_color=s.get("stroke_color", "#000000"),
-            stroke_width=s.get("stroke_width", 2.0),
-            stroke_enabled=s.get("stroke_enabled", True),
-            bg_color=s.get("bg_color", "#000000"),
-            bg_opacity=s.get("bg_opacity", 0.6),
-            bg_padding_x=s.get("bg_padding_x", s.get("outline_size", 12)),
-            bg_padding_y=s.get("bg_padding_y", 4),
-            bg_corner_radius=s.get("bg_corner_radius", 4),
-            bg_enabled=s.get("bg_enabled", True),
-            shadow_color=s.get("shadow_color", "#000000"),
-            shadow_opacity=s.get("shadow_opacity", 0.8),
-            shadow_angle=s.get("shadow_angle", 45.0),
-            shadow_distance=s.get("shadow_distance", 3.0),
-            shadow_blur=s.get("shadow_blur", 2.0),
-            shadow_enabled=s.get("shadow_enabled", False),
-            alignment=s.get("subtitle_alignment", 2),
-            margin_v=s.get("margin_v", 50),
-            margin_l=s.get("margin_l", 20),
-            margin_r=s.get("margin_r", 20),
-            one_word_enabled=bool(s.get("one_word_enabled", False)),
-            one_word_max_words=int(s.get("one_word_max_words", 1)),
-            one_word_uppercase=bool(s.get("one_word_uppercase", True)),
-            one_word_strip_punct=bool(s.get("one_word_strip_punct", True)),
-            one_word_audio_sync=bool(s.get("one_word_audio_sync", True)),
-        )
-        self.style_panel.load_from_style(preset)
+            saved_srt_files = s.get("srt_files", [])
+            if isinstance(saved_srt_files, list) and saved_srt_files:
+                self.pick_srt.set_selected_files(saved_srt_files)
+                self._log_debug(f"Restored {len(saved_srt_files)} saved SRT files")
 
-        self.cmb_resolution.setCurrentIndex(s.get("resolution", 0))
-        self.spn_concurrent.setValue(s.get("max_concurrent_renders", 2))
-        self.spn_slow_min.setValue(s.get("slow_min", 35.0))
-        self.spn_slow_max.setValue(s.get("slow_max", 45.0))
-        bg_zoom_val = float(s.get("bg_zoom", 100.0))
-        self.spn_bg_zoom.setValue(bg_zoom_val)
-        self._on_bg_zoom_changed(bg_zoom_val)
-        bg_blur_val = float(s.get("bg_blur", 0.0))
-        self.spn_bg_blur.setValue(bg_blur_val)
-        self._on_bg_blur_changed(bg_blur_val)
+            # Load subtitle style from saved settings
+            preset = SubtitleStylePreset(
+                name="Restored",
+                font_name=s.get("font_name", "Arial"),
+                font_size=s.get("font_size", 40),
+                font_bold=bool(s.get("font_bold", False)),
+                font_italic=bool(s.get("font_italic", False)),
+                font_color=s.get("font_color", "#FFFFFF"),
+                stroke_color=s.get("stroke_color", "#000000"),
+                stroke_width=s.get("stroke_width", 2.0),
+                stroke_enabled=s.get("stroke_enabled", True),
+                bg_color=s.get("bg_color", "#000000"),
+                bg_opacity=s.get("bg_opacity", 0.6),
+                bg_padding_x=s.get("bg_padding_x", s.get("outline_size", 12)),
+                bg_padding_y=s.get("bg_padding_y", 4),
+                bg_corner_radius=s.get("bg_corner_radius", 4),
+                bg_enabled=s.get("bg_enabled", True),
+                shadow_color=s.get("shadow_color", "#000000"),
+                shadow_opacity=s.get("shadow_opacity", 0.8),
+                shadow_angle=s.get("shadow_angle", 45.0),
+                shadow_distance=s.get("shadow_distance", 3.0),
+                shadow_blur=s.get("shadow_blur", 2.0),
+                shadow_enabled=s.get("shadow_enabled", False),
+                alignment=s.get("subtitle_alignment", 2),
+                margin_v=s.get("margin_v", 50),
+                margin_l=s.get("margin_l", 20),
+                margin_r=s.get("margin_r", 20),
+                one_word_enabled=bool(s.get("one_word_enabled", False)),
+                one_word_max_words=int(s.get("one_word_max_words", 1)),
+                one_word_uppercase=bool(s.get("one_word_uppercase", True)),
+                one_word_strip_punct=bool(s.get("one_word_strip_punct", True)),
+                one_word_audio_sync=bool(s.get("one_word_audio_sync", True)),
+            )
+            self.style_panel.load_from_style(preset)
 
-        # Tolerate legacy int-saved fps values (30) and the old "23" for 23.976.
-        _fps_saved = str(s.get("fps", "30"))
-        idx = self.cmb_fps.findData(_fps_saved)
-        if idx < 0 and _fps_saved in ("23", "23.976"):
-            idx = self.cmb_fps.findData("24000/1001")
-        if idx < 0:
-            idx = self.cmb_fps.findData(str(int(float(_fps_saved)))) if _fps_saved.replace(".", "").isdigit() else -1
-        self.cmb_fps.setCurrentIndex(idx if idx >= 0 else 2)
+            self.cmb_resolution.setCurrentIndex(s.get("resolution", 0))
+            self.spn_concurrent.setValue(s.get("max_concurrent_renders", 2))
+            self.spn_slow_min.setValue(s.get("slow_min", 35.0))
+            self.spn_slow_max.setValue(s.get("slow_max", 45.0))
+            bg_zoom_val = float(s.get("bg_zoom", 100.0))
+            self.spn_bg_zoom.setValue(bg_zoom_val)
+            bg_blur_val = float(s.get("bg_blur", 0.0))
+            self.spn_bg_blur.setValue(bg_blur_val)
 
-        codec_val = s.get("codec", "hevc_nvenc")
-        for i, (_, val) in enumerate(CODECS):
-            if val == codec_val:
-                self.cmb_codec.setCurrentIndex(i)
-                break
+            # Tolerate legacy int-saved fps values (30) and the old "23" for 23.976.
+            _fps_saved = str(s.get("fps", "30"))
+            idx = self.cmb_fps.findData(_fps_saved)
+            if idx < 0 and _fps_saved in ("23", "23.976"):
+                idx = self.cmb_fps.findData("24000/1001")
+            if idx < 0:
+                idx = self.cmb_fps.findData(str(int(float(_fps_saved)))) if _fps_saved.replace(".", "").isdigit() else -1
+            self.cmb_fps.setCurrentIndex(idx if idx >= 0 else 2)
 
-        self._load_presets()
+            codec_val = s.get("codec", "hevc_nvenc")
+            for i, (_, val) in enumerate(CODECS):
+                if val == codec_val:
+                    self.cmb_codec.setCurrentIndex(i)
+                    break
 
-        # Restore logo settings (5 layers)
-        for idx, ctrl in enumerate(self.logo_layers):
-            layer_num = idx + 1
-            ctrl.chk_enabled.setChecked(s.get(f"logo_enabled_{layer_num}", False))
-            
-            src_type = s.get(f"logo_source_type_{layer_num}", 2) # Default to Static file
-            ctrl.cmb_source_type.setCurrentIndex(src_type)
-            
-            path_val = s.get(f"logo_path_{layer_num}", "")
-            ctrl.edit_path.setText(path_val)
-            
-            # Restore logo_position directly 1:1 from combobox index (0: Center, 1: BR, 2: BL, 3: TR, 4: TL)
-            ctrl.cmb_pos.setCurrentIndex(s.get(f"logo_position_{layer_num}", 0))
-            
-            ctrl.spn_size.setValue(s.get(f"logo_size_{layer_num}", 100))
-            ctrl.spn_opacity.setValue(s.get(f"logo_opacity_{layer_num}", 90))
-            
-            ctrl.spn_margin_t.setValue(s.get(f"logo_margin_t_{layer_num}", 20))
-            ctrl.spn_margin_b.setValue(s.get(f"logo_margin_b_{layer_num}", 20))
-            ctrl.spn_margin_l.setValue(s.get(f"logo_margin_l_{layer_num}", 20))
-            ctrl.spn_margin_r.setValue(s.get(f"logo_margin_r_{layer_num}", 20))
-            
-            ctrl.spn_crop_t.setValue(s.get(f"logo_crop_t_{layer_num}", 0))
-            ctrl.spn_crop_b.setValue(s.get(f"logo_crop_b_{layer_num}", 0))
-            ctrl.spn_crop_l.setValue(s.get(f"logo_crop_l_{layer_num}", 0))
-            ctrl.spn_crop_r.setValue(s.get(f"logo_crop_r_{layer_num}", 0))
-            ctrl.set_crop_mode_checked(s.get(f"logo_crop_mode_{layer_num}", False))
-            ctrl.spn_speed.setValue(s.get(f"logo_speed_{layer_num}", 100))
-            ctrl.spn_blur.setValue(s.get(f"logo_blur_{layer_num}", 0.0))
-            
-            ctrl.chk_chroma_enabled.setChecked(s.get(f"logo_chroma_enabled_{layer_num}", False))
-            ctrl.spn_chroma_sim.setValue(s.get(f"logo_chroma_sim_{layer_num}", 0.38))
-            ctrl.spn_chroma_blend.setValue(s.get(f"logo_chroma_blend_{layer_num}", 0.08))
-            ctrl.set_chroma_color(s.get(f"logo_chroma_color_{layer_num}", "#00FF00"))
-            ctrl.spn_chroma_spill.setValue(s.get(f"logo_chroma_spill_{layer_num}", 0.0))
-            ctrl.chroma_params_frame.setVisible(ctrl.chk_chroma_enabled.isChecked())
+            self._load_presets()
 
-            ctrl.chk_luma_enabled.setChecked(s.get(f"logo_luma_enabled_{layer_num}", False))
-            ctrl.spn_luma_threshold.setValue(s.get(f"logo_luma_threshold_{layer_num}", 0.10))
-            ctrl.spn_luma_tolerance.setValue(s.get(f"logo_luma_tolerance_{layer_num}", 0.05))
-            ctrl.spn_luma_softness.setValue(s.get(f"logo_luma_softness_{layer_num}", 0.05))
-            ctrl.luma_params_frame.setVisible(ctrl.chk_luma_enabled.isChecked())
-            ctrl.color_panel.set_config(s.get(f"logo_color_grade_{layer_num}"))
+            # Restore logo settings (5 layers)
+            for idx, ctrl in enumerate(self.logo_layers):
+                layer_num = idx + 1
+                ctrl._loading = True
+                try:
+                    ctrl.chk_enabled.setChecked(s.get(f"logo_enabled_{layer_num}", False))
 
-            ctrl._update_speed_visibility()
-            
-        self._on_logo_settings_changed()
+                    src_type = s.get(f"logo_source_type_{layer_num}", 2)  # Default to Static file
+                    ctrl.cmb_source_type.setCurrentIndex(src_type)
 
-        # Restore Edit Video layers (5 layers)
-        for idx, widget in enumerate(self.video_layer_widgets):
-            layer_num = idx + 1
-            is_l1 = (layer_num == 1)
-            widget.chk_enabled.setChecked(s.get(f"vlayer_enabled_{layer_num}", is_l1))
-            widget.cmb_source_type.setCurrentIndex(s.get(f"vlayer_source_type_{layer_num}", 0 if is_l1 else 1))
-            widget.edit_path.setText(s.get(f"vlayer_path_{layer_num}", ""))
-            
-            widget.cmb_pos.setCurrentIndex(s.get(f"vlayer_position_{layer_num}", 0))
-            widget.spn_size.setValue(s.get(f"vlayer_size_{layer_num}", 100))
-            widget.spn_opacity.setValue(s.get(f"vlayer_opacity_{layer_num}", 100))
-            
-            widget.spn_margin_t.setValue(s.get(f"vlayer_margin_t_{layer_num}", 0))
-            widget.spn_margin_b.setValue(s.get(f"vlayer_margin_b_{layer_num}", 0))
-            widget.spn_margin_l.setValue(s.get(f"vlayer_margin_l_{layer_num}", 0))
-            widget.spn_margin_r.setValue(s.get(f"vlayer_margin_r_{layer_num}", 0))
-            
-            widget.spn_crop_t.setValue(s.get(f"vlayer_crop_t_{layer_num}", 0))
-            widget.spn_crop_b.setValue(s.get(f"vlayer_crop_b_{layer_num}", 0))
-            widget.spn_crop_l.setValue(s.get(f"vlayer_crop_l_{layer_num}", 0))
-            widget.spn_crop_r.setValue(s.get(f"vlayer_crop_r_{layer_num}", 0))
-            widget.set_crop_mode_checked(s.get(f"vlayer_crop_mode_{layer_num}", False))
-            widget.spn_speed.setValue(s.get(f"vlayer_speed_{layer_num}", 100))
-            widget.spn_blur.setValue(s.get(f"vlayer_blur_{layer_num}", 0.0))
-            
-            widget.chk_chroma_enabled.setChecked(s.get(f"vlayer_chroma_enabled_{layer_num}", False))
-            widget.spn_chroma_sim.setValue(s.get(f"vlayer_chroma_sim_{layer_num}", 0.38))
-            widget.spn_chroma_blend.setValue(s.get(f"vlayer_chroma_blend_{layer_num}", 0.08))
-            widget.set_chroma_color(s.get(f"vlayer_chroma_color_{layer_num}", "#00FF00"))
-            widget.spn_chroma_spill.setValue(s.get(f"vlayer_chroma_spill_{layer_num}", 0.0))
-            widget.chroma_params_frame.setVisible(widget.chk_chroma_enabled.isChecked())
+                    path_val = s.get(f"logo_path_{layer_num}", "")
+                    ctrl.edit_path.setText(path_val)
 
-            widget.chk_luma_enabled.setChecked(s.get(f"vlayer_luma_enabled_{layer_num}", False))
-            widget.spn_luma_threshold.setValue(s.get(f"vlayer_luma_threshold_{layer_num}", 0.10))
-            widget.spn_luma_tolerance.setValue(s.get(f"vlayer_luma_tolerance_{layer_num}", 0.05))
-            widget.spn_luma_softness.setValue(s.get(f"vlayer_luma_softness_{layer_num}", 0.05))
-            widget.luma_params_frame.setVisible(widget.chk_luma_enabled.isChecked())
-            widget.color_panel.set_config(s.get(f"vlayer_color_grade_{layer_num}"))
+                    # Restore logo_position directly 1:1 from combobox index (0: Center, 1: BR, 2: BL, 3: TR, 4: TL)
+                    ctrl.cmb_pos.blockSignals(True)
+                    ctrl.cmb_pos.setCurrentIndex(s.get(f"logo_position_{layer_num}", 0))
+                    ctrl.cmb_pos.blockSignals(False)
 
-            widget._update_speed_visibility()
+                    ctrl.spn_size.setValue(s.get(f"logo_size_{layer_num}", 100))
+                    ctrl.spn_opacity.setValue(s.get(f"logo_opacity_{layer_num}", 90))
 
-        self._on_video_layer_changed()
+                    ctrl.spn_margin_t.setValue(s.get(f"logo_margin_t_{layer_num}", 20))
+                    ctrl.spn_margin_b.setValue(s.get(f"logo_margin_b_{layer_num}", 20))
+                    ctrl.spn_margin_l.setValue(s.get(f"logo_margin_l_{layer_num}", 20))
+                    ctrl.spn_margin_r.setValue(s.get(f"logo_margin_r_{layer_num}", 20))
 
-        # Restore active mode tab
-        active_tab_mode = s.get("active_tab_mode", "sub")
-        if active_tab_mode == "video":
-            self._on_mode_video_clicked()
-        else:
-            self._on_mode_sub_clicked()
+                    ctrl.spn_crop_t.setValue(s.get(f"logo_crop_t_{layer_num}", 0))
+                    ctrl.spn_crop_b.setValue(s.get(f"logo_crop_b_{layer_num}", 0))
+                    ctrl.spn_crop_l.setValue(s.get(f"logo_crop_l_{layer_num}", 0))
+                    ctrl.spn_crop_r.setValue(s.get(f"logo_crop_r_{layer_num}", 0))
+                    ctrl.set_crop_mode_checked(s.get(f"logo_crop_mode_{layer_num}", False))
+                    ctrl.spn_speed.setValue(s.get(f"logo_speed_{layer_num}", 100))
+                    ctrl.spn_blur.setValue(s.get(f"logo_blur_{layer_num}", 0.0))
 
-        # Restore active presets and layer tabs
-        active_preset_name = s.get("active_preset_name", "")
-        if active_preset_name:
-            idx = self.cmb_preset.findText(active_preset_name)
-            if idx >= 0:
-                self.cmb_preset.setCurrentIndex(idx)
+                    ctrl.chk_chroma_enabled.setChecked(s.get(f"logo_chroma_enabled_{layer_num}", False))
+                    ctrl.spn_chroma_sim.setValue(s.get(f"logo_chroma_sim_{layer_num}", 0.38))
+                    ctrl.spn_chroma_blend.setValue(s.get(f"logo_chroma_blend_{layer_num}", 0.08))
+                    ctrl.set_chroma_color(s.get(f"logo_chroma_color_{layer_num}", "#00FF00"))
+                    ctrl.spn_chroma_spill.setValue(s.get(f"logo_chroma_spill_{layer_num}", 0.0))
+                    ctrl.chroma_params_frame.setVisible(ctrl.chk_chroma_enabled.isChecked())
 
-        if hasattr(self, "layer_tab_widget"):
-            self.layer_tab_widget.setCurrentIndex(0)
-        if hasattr(self, "video_tab_widget"):
-            self.video_tab_widget.setCurrentIndex(0)
-        if hasattr(self, "inspector_tab_widget"):
-            self.inspector_tab_widget.setCurrentIndex(0)
+                    ctrl.chk_luma_enabled.setChecked(s.get(f"logo_luma_enabled_{layer_num}", False))
+                    ctrl.spn_luma_threshold.setValue(s.get(f"logo_luma_threshold_{layer_num}", 0.10))
+                    ctrl.spn_luma_tolerance.setValue(s.get(f"logo_luma_tolerance_{layer_num}", 0.05))
+                    ctrl.spn_luma_softness.setValue(s.get(f"logo_luma_softness_{layer_num}", 0.05))
+                    ctrl.luma_params_frame.setVisible(ctrl.chk_luma_enabled.isChecked())
+                    ctrl.color_panel.set_config(s.get(f"logo_color_grade_{layer_num}"))
+                finally:
+                    ctrl._loading = False
+                ctrl._update_speed_visibility()
+                ctrl._refresh_section_badges()
 
-        # setCurrentIndex is a no-op when the index is unchanged, so sync each
-        # preview's crop-edit state to the active layer's restored toggle here.
-        if hasattr(self, "video_layout_preview") and self.video_layer_widgets:
-            _vi = self.video_tab_widget.currentIndex()
-            if 0 <= _vi < len(self.video_layer_widgets):
-                self.video_layout_preview.set_crop_mode(self.video_layer_widgets[_vi].btn_crop_mode.isChecked())
-        if hasattr(self, "preview_widget") and self.logo_layers:
-            _li = self.layer_tab_widget.currentIndex()
-            if 0 <= _li < len(self.logo_layers) and hasattr(self.preview_widget, "set_crop_mode"):
-                self.preview_widget.set_crop_mode(self.logo_layers[_li].btn_crop_mode.isChecked())
+            # Restore Edit Video layers (5 layers)
+            for idx, widget in enumerate(self.video_layer_widgets):
+                layer_num = idx + 1
+                is_l1 = (layer_num == 1)
+                widget._loading = True
+                try:
+                    widget.chk_enabled.setChecked(s.get(f"vlayer_enabled_{layer_num}", is_l1))
+                    widget.cmb_source_type.setCurrentIndex(s.get(f"vlayer_source_type_{layer_num}", 0 if is_l1 else 1))
+                    widget.edit_path.setText(s.get(f"vlayer_path_{layer_num}", ""))
 
-        # Auto-scan if files already set
-        if self.pick_audio.selected_files() and self.pick_srt.selected_files():
-            self._scan_pairs()
+                    widget.cmb_pos.blockSignals(True)
+                    widget.cmb_pos.setCurrentIndex(s.get(f"vlayer_position_{layer_num}", 0))
+                    widget.cmb_pos.blockSignals(False)
 
-        # Restore selected rows in tables
-        selected_audio_row = s.get("selected_audio_row", -1)
-        if selected_audio_row >= 0 and selected_audio_row < self.pair_table.rowCount():
-            self.pair_table.selectRow(selected_audio_row)
+                    widget.spn_size.setValue(s.get(f"vlayer_size_{layer_num}", 100))
+                    widget.spn_opacity.setValue(s.get(f"vlayer_opacity_{layer_num}", 100))
 
-        selected_video_row = s.get("selected_video_row", -1)
-        if selected_video_row >= 0 and selected_video_row < self.vid_batch_table.rowCount():
-            self.vid_batch_table.selectRow(selected_video_row)
+                    widget.spn_margin_t.setValue(s.get(f"vlayer_margin_t_{layer_num}", 0))
+                    widget.spn_margin_b.setValue(s.get(f"vlayer_margin_b_{layer_num}", 0))
+                    widget.spn_margin_l.setValue(s.get(f"vlayer_margin_l_{layer_num}", 0))
+                    widget.spn_margin_r.setValue(s.get(f"vlayer_margin_r_{layer_num}", 0))
 
-        # Trigger resolution update on preview widgets after settings load
+                    widget.spn_crop_t.setValue(s.get(f"vlayer_crop_t_{layer_num}", 0))
+                    widget.spn_crop_b.setValue(s.get(f"vlayer_crop_b_{layer_num}", 0))
+                    widget.spn_crop_l.setValue(s.get(f"vlayer_crop_l_{layer_num}", 0))
+                    widget.spn_crop_r.setValue(s.get(f"vlayer_crop_r_{layer_num}", 0))
+                    widget.set_crop_mode_checked(s.get(f"vlayer_crop_mode_{layer_num}", False))
+                    widget.spn_speed.setValue(s.get(f"vlayer_speed_{layer_num}", 100))
+                    widget.spn_blur.setValue(s.get(f"vlayer_blur_{layer_num}", 0.0))
+
+                    widget.chk_chroma_enabled.setChecked(s.get(f"vlayer_chroma_enabled_{layer_num}", False))
+                    widget.spn_chroma_sim.setValue(s.get(f"vlayer_chroma_sim_{layer_num}", 0.38))
+                    widget.spn_chroma_blend.setValue(s.get(f"vlayer_chroma_blend_{layer_num}", 0.08))
+                    widget.set_chroma_color(s.get(f"vlayer_chroma_color_{layer_num}", "#00FF00"))
+                    widget.spn_chroma_spill.setValue(s.get(f"vlayer_chroma_spill_{layer_num}", 0.0))
+                    widget.chroma_params_frame.setVisible(widget.chk_chroma_enabled.isChecked())
+
+                    widget.chk_luma_enabled.setChecked(s.get(f"vlayer_luma_enabled_{layer_num}", False))
+                    widget.spn_luma_threshold.setValue(s.get(f"vlayer_luma_threshold_{layer_num}", 0.10))
+                    widget.spn_luma_tolerance.setValue(s.get(f"vlayer_luma_tolerance_{layer_num}", 0.05))
+                    widget.spn_luma_softness.setValue(s.get(f"vlayer_luma_softness_{layer_num}", 0.05))
+                    widget.luma_params_frame.setVisible(widget.chk_luma_enabled.isChecked())
+                    widget.color_panel.set_config(s.get(f"vlayer_color_grade_{layer_num}"))
+                finally:
+                    widget._loading = False
+                widget._update_speed_visibility()
+                widget._refresh_section_badges()
+
+            # Restore active mode tab
+            active_tab_mode = s.get("active_tab_mode", "sub")
+            if active_tab_mode == "video":
+                self._on_mode_video_clicked()
+            else:
+                self._on_mode_sub_clicked()
+
+            # Restore active presets and layer tabs
+            active_preset_name = s.get("active_preset_name", "")
+            if active_preset_name:
+                idx = self.cmb_preset.findText(active_preset_name)
+                if idx >= 0:
+                    self.cmb_preset.setCurrentIndex(idx)
+
+            if hasattr(self, "layer_tab_widget"):
+                self.layer_tab_widget.setCurrentIndex(0)
+            if hasattr(self, "video_tab_widget"):
+                self.video_tab_widget.setCurrentIndex(0)
+            if hasattr(self, "inspector_tab_widget"):
+                self.inspector_tab_widget.setCurrentIndex(1 if active_tab_mode == "video" else 0)
+
+            # setCurrentIndex is a no-op when the index is unchanged, so sync each
+            # preview's crop-edit state to the active layer's restored toggle here.
+            if hasattr(self, "video_layout_preview") and self.video_layer_widgets:
+                _vi = self.video_tab_widget.currentIndex()
+                if 0 <= _vi < len(self.video_layer_widgets):
+                    self.video_layout_preview.set_crop_mode(self.video_layer_widgets[_vi].btn_crop_mode.isChecked())
+            if hasattr(self, "preview_widget") and self.logo_layers:
+                _li = self.layer_tab_widget.currentIndex()
+                if 0 <= _li < len(self.logo_layers) and hasattr(self.preview_widget, "set_crop_mode"):
+                    self.preview_widget.set_crop_mode(self.logo_layers[_li].btn_crop_mode.isChecked())
+
+            # Auto-scan if files already set
+            if self.pick_audio.selected_files() and self.pick_srt.selected_files():
+                self._scan_pairs()
+
+            # Restore selected rows in tables
+            selected_audio_row = s.get("selected_audio_row", -1)
+            if selected_audio_row >= 0 and selected_audio_row < self.pair_table.rowCount():
+                self.pair_table.selectRow(selected_audio_row)
+
+            selected_video_row = s.get("selected_video_row", -1)
+            if selected_video_row >= 0 and selected_video_row < self.vid_batch_table.rowCount():
+                self.vid_batch_table.selectRow(selected_video_row)
+        finally:
+            self._loading_state = False
+
+        # One consolidated preview refresh after bulk restore (no spurious save timer)
+        saved_active_preset = self._active_preset
+        self._on_style_changed(self.style_panel.get_style())
+        self._active_preset = saved_active_preset
+        self._on_bg_zoom_changed(self.spn_bg_zoom.value(), save=False)
+        self._on_bg_blur_changed(self.spn_bg_blur.value(), save=False)
+        self._update_logo_preview_frames(save=False)
+        self._on_video_layer_changed(save=False)
         self._on_resolution_changed()
 
     def _auto_export_json(self):
@@ -1926,10 +2370,6 @@ class MainWindow(QMainWindow):
             self._log_debug(f"Failed to load project file: {e}")
             QMessageBox.critical(self, "Lỗi", f"Không thể mở dự án: {e}")
 
-    def closeEvent(self, event):
-        self._save_settings()
-        event.accept()
-
     def _export_json(self):
         path, _ = QFileDialog.getSaveFileName(
             self, "Xuất lựa chọn ra JSON", "selections.json",
@@ -1982,16 +2422,24 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _check_deps(self):
-        from utils.gpu_detect import check_ffmpeg, check_ffprobe
+        task = _DepsCheckTask()
+        task.signals.done.connect(self._on_deps_checked)
+        self._bg_pool.start(task)
+
+    def _on_deps_checked(self, has_ffmpeg: bool, has_ffprobe: bool):
+        if getattr(self, "_closing", False):
+            return
         issues = []
-        if not check_ffmpeg():
+        if not has_ffmpeg:
             issues.append("• FFmpeg không tìm thấy — hãy cài FFmpeg và thêm vào PATH")
-        if not check_ffprobe():
+        if not has_ffprobe:
             issues.append("• FFprobe không tìm thấy — thường đi kèm FFmpeg")
         if issues:
             QMessageBox.warning(self, "Thiếu phụ thuộc", "\n".join(issues))
 
     def _on_file_selection_change(self, _value):
+        if getattr(self, "_ow_playing", False) or getattr(self, "_ow_preparing", False):
+            self._stop_one_word_preview()
         self._log_debug(
             f"File selection changed | bg={len(self.pick_bg.selected_files())} | media={len(self.pick_audio.selected_files())} | srt={len(self.pick_srt.selected_files())}"
         )
@@ -2203,11 +2651,77 @@ class MainWindow(QMainWindow):
         return True
 
     def _start_render(self):
-        if getattr(self, "_ow_playing", False):
-            self._stop_one_word_preview()
-        if not self._guard_license_active():
+        if getattr(self, "_render_auth_pending", False):
             return
+        if self._worker is not None and self._worker.isRunning():
+            return
+        if getattr(self, "_ow_playing", False) or getattr(self, "_ow_preparing", False):
+            self._stop_one_word_preview()
+
+        self._render_auth_pending = True
+        self._render_btn_prev_text = self.btn_render.text()
+        self.btn_render.setEnabled(False)
+        self.btn_render.setText("Đang xác thực...")
+
+        task = _LicenseCheckTask(
+            self.license_manager,
+            force_refresh=True,
+            epoch=self._license_epoch,
+            shutdown_event=self._shutdown_event,
+        )
+        task.signals.result.connect(self._on_render_license_checked)
+        self._bg_pool.start(task)
+
+    def _on_render_license_checked(self, info, epoch: int | None = None):
+        self._render_auth_pending = False
+        prev_text = getattr(self, "_render_btn_prev_text", "Xuất video") or "Xuất video"
+        if hasattr(self, "btn_render"):
+            self.btn_render.setText(prev_text)
+
+        if getattr(self, "_closing", False):
+            return
+        if epoch is not None and epoch != getattr(self, "_license_epoch", 0):
+            if hasattr(self, "btn_render"):
+                self.btn_render.setEnabled(True)
+            return
+        if getattr(self, "_license_dialog_open", False):
+            if hasattr(self, "btn_render"):
+                self.btn_render.setEnabled(True)
+            if info is not None and not getattr(info, "is_valid", False) and info.status != LicenseStatus.SERVER_ERROR:
+                self._mandatory_license_pending = True
+            return
+
+        if info is None:
+            info = LicenseInfo(status=LicenseStatus.SERVER_ERROR)
+
+        if info.status != LicenseStatus.SERVER_ERROR:
+            self._license_info = info
+            self._apply_entitlements_to_ui(info)
+            if hasattr(self, "_update_license_badge"):
+                self._update_license_badge(info)
+
+        if info.status == LicenseStatus.SECURITY_VIOLATION:
+            if hasattr(self, "btn_render"):
+                self.btn_render.setEnabled(True)
+            self._handle_security_violation_info(info)
+            return
+
+        if not info.is_valid:
+            if hasattr(self, "btn_render"):
+                self.btn_render.setEnabled(True)
+            QMessageBox.warning(
+                self,
+                "Bản Quyền Hết Hạn / Không Hợp Lệ",
+                "Không thể thực hiện tác vụ: Bản quyền ứng dụng đã hết hạn hoặc bị thu hồi.\nVui lòng gia hạn key mới."
+            )
+            self._show_license_window(mandatory=True)
+            return
+
+        self._continue_start_render()
+
+    def _continue_start_render(self):
         if not self._validate():
+            self.btn_render.setEnabled(True)
             return
 
         self._save_timer.stop()
@@ -2235,6 +2749,7 @@ class MainWindow(QMainWindow):
                         matched_pairs.append(p)
 
         if not matched_pairs:
+            self.btn_render.setEnabled(True)
             QMessageBox.warning(self, "Cảnh báo", "Bạn chưa chọn bất kỳ video nào để render!")
             return
 
@@ -2374,7 +2889,7 @@ class MainWindow(QMainWindow):
             self.preview_widget.set_frame(None)
             return
         path = video_files[0]
-        if not os.path.exists(path):
+        if not os.path.exists(path) or path.lower().endswith(_AUDIO_ONLY_EXTS):
             self.preview_widget.set_frame(None)
             return
         if not hasattr(self, "_video_frame_cache"):
@@ -2390,8 +2905,9 @@ class MainWindow(QMainWindow):
         self.frame_pool.start(task)
 
     def _on_sub_preview_frame_loaded(self, path: str, image: QImage):
-        if path in self.running_extractions:
-            self.running_extractions.remove(path)
+        self.running_extractions.discard(path)
+        if getattr(self, "_closing", False):
+            return
         if image and not image.isNull():
             self._add_frame_to_cache(path, image)
             video_files = self.pick_bg.selected_files()
@@ -2400,6 +2916,8 @@ class MainWindow(QMainWindow):
 
     def _on_pair_selection_changed(self):
         """Update preview background and subtitle text when a pair is selected in the table."""
+        if getattr(self, "_ow_playing", False) or getattr(self, "_ow_preparing", False):
+            self._stop_one_word_preview()
         selected_ranges = self.pair_table.selectedRanges()
         if not selected_ranges:
             return
@@ -2462,8 +2980,6 @@ class MainWindow(QMainWindow):
             self._scan_pairs()
             if srt_files:
                 self.style_panel.reload_srt_entries(srt_files[0])
-                if hasattr(self, "preview_widget"):
-                    self.preview_widget.reload_srt_entries(srt_files[0])
         elif errors:
             QMessageBox.warning(self, "Dời về 0s", f"Lỗi: {', '.join(errors)}")
         self._log(f"[Timing] Shift to 0s: {changed} file, offset=-{total_offset_ms}ms")
@@ -2543,7 +3059,7 @@ class MainWindow(QMainWindow):
         self._scan_pairs()
 
     def _on_mode_video_clicked(self):
-        if getattr(self, "_ow_playing", False):
+        if getattr(self, "_ow_playing", False) or getattr(self, "_ow_preparing", False):
             self._stop_one_word_preview()
         self.btn_tab_sub.setChecked(False)
         self.btn_tab_video.setChecked(True)
@@ -2645,8 +3161,10 @@ class MainWindow(QMainWindow):
     def _on_video_batch_selection_changed(self):
         self._update_video_preview_frames()
 
-    def _on_video_layer_changed(self):
+    def _on_video_layer_changed(self, save: bool = True):
         """Build layer configs and pass them to VideoLayoutPreview."""
+        if getattr(self, "_loading_state", False):
+            return
         if not hasattr(self, "video_layout_preview") or not hasattr(self, "video_layer_widgets"):
             return
         
@@ -2662,7 +3180,8 @@ class MainWindow(QMainWindow):
 
         self.video_layout_preview.set_configs(configs)
         self._update_video_preview_frames()
-        self._save_timer.start(1000)
+        if save:
+            self._save_timer.start(1000)
 
     def _update_video_preview_frames(self):
         if not hasattr(self, "video_layout_preview") or not hasattr(self, "video_layer_widgets"):
@@ -2674,20 +3193,23 @@ class MainWindow(QMainWindow):
         def get_cached_frame(path):
             if not path or not os.path.exists(path):
                 return None
+            lower_path = path.lower()
+            if lower_path.endswith(_AUDIO_ONLY_EXTS):
+                return None
             if path in self._video_frame_cache:
                 return self._video_frame_cache[path]
-            
-            lower_path = path.lower()
-            if any(lower_path.endswith(ext) for ext in [".png", ".jpg", ".jpeg", ".bmp", ".webp"]):
+
+            if any(lower_path.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".bmp", ".webp")):
                 img = QImage(path)
                 if not img.isNull():
                     self._add_frame_to_cache(path, img)
                     return self._video_frame_cache[path]
-            
+                return None
+
             # Asynchronous extraction for videos to prevent UI freezing
             if path in self.running_extractions:
                 return None
-            
+
             self.running_extractions.add(path)
             task = FrameExtractTask(path)
             task.signals.loaded.connect(self._on_frame_loaded)
@@ -2742,8 +3264,9 @@ class MainWindow(QMainWindow):
             self._video_frame_cache.pop(next(iter(self._video_frame_cache)), None)
 
     def _on_frame_loaded(self, path: str, image: QImage):
-        if path in self.running_extractions:
-            self.running_extractions.remove(path)
+        self.running_extractions.discard(path)
+        if getattr(self, "_closing", False):
+            return
         if image and not image.isNull():
             self._add_frame_to_cache(path, image)
             self._update_video_preview_frames()
@@ -2955,8 +3478,18 @@ class MainWindow(QMainWindow):
         return f"{s // 60}:{s % 60:02d}"
 
     def _toggle_one_word_preview(self):
-        if getattr(self, "_ow_playing", False):
+        if getattr(self, "_ow_playing", False) or getattr(self, "_ow_preparing", False):
             self._stop_one_word_preview()
+            return
+
+        from core.entitlements import Entitlements
+        if not Entitlements.from_license(getattr(self, "_license_info", None)).one_word_caption:
+            QMessageBox.information(
+                self,
+                "Tính Năng Gói Pro",
+                "One-Word Caption và nghe thử 60s chỉ khả dụng trên gói EncoMie Pro.\n"
+                "Vui lòng nâng cấp hoặc kích hoạt License Pro để sử dụng tính năng này.",
+            )
             return
 
         style = self.style_panel.get_style()
@@ -2979,12 +3512,6 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Nghe thử 60s", f"Không thể khởi tạo trình phát âm thanh QtMultimedia: {exc}")
             return
 
-        from core.word_aligner import align_entries_to_words, extract_preview_audio_wav
-
-        self.btn_ow_play.setEnabled(False)
-        self.btn_ow_play.setText("Đang xử lý...")
-        QApplication.processEvents()
-
         try:
             st_a = os.stat(audio_path)
             st_s = os.stat(srt_path)
@@ -2994,58 +3521,121 @@ class MainWindow(QMainWindow):
                 os.path.abspath(srt_path), st_s.st_mtime_ns, st_s.st_size,
                 style.one_word_max_words, style.one_word_audio_sync,
             )
-            if self._ow_cache_key != cues_key:
-                entries = SrtService.parse(srt_path)
-                aligned = align_entries_to_words(
-                    entries,
-                    audio_path=audio_path,
-                    max_words=style.one_word_max_words,
-                    uppercase=False,     # format live so user can toggle ALL CAPS / punct mid-playback
-                    strip_punct=False,
-                    audio_sync=style.one_word_audio_sync,
-                    max_duration_s=60.0,
-                )
-                self._ow_cues = [(e.start_ms(), e.end_ms(), e.text) for e in aligned]
-                self._ow_starts = [c[0] for c in self._ow_cues]
-                self._ow_cache_key = cues_key
+            need_cues = (self._ow_cache_key != cues_key)
+            need_wav = (
+                getattr(self, "_ow_wav_key", None) != wav_key
+                or not self._ow_temp_wav
+                or not os.path.exists(self._ow_temp_wav)
+            )
 
-            if getattr(self, "_ow_wav_key", None) != wav_key or not self._ow_temp_wav or not os.path.exists(self._ow_temp_wav):
-                # Release Windows file handle on QMediaPlayer before overwriting WAV
-                if self._ow_player is not None:
-                    self._ow_player.stop()
-                    self._ow_player.setSource(QUrl())
-                if not self._ow_temp_wav:
-                    import tempfile
-                    fd, tmp_wav = tempfile.mkstemp(prefix="encomie_ow60_", suffix=".wav")
-                    os.close(fd)
-                    self._ow_temp_wav = tmp_wav
-                if not extract_preview_audio_wav(audio_path, self._ow_temp_wav, duration_s=60.0):
-                    raise RuntimeError("FFmpeg không thể trích xuất 60 giây âm thanh xem trước.")
-                self._ow_wav_key = wav_key
+            if not need_cues and not need_wav:
+                self._start_ow_playback()
+                return
 
-            if self._ow_player is None:
-                self._ow_audio_output = QAudioOutput(self)
-                self._ow_audio_output.setVolume(1.0)
-                self._ow_player = QMediaPlayer(self)
-                self._ow_player.setAudioOutput(self._ow_audio_output)
-                self._ow_player.errorOccurred.connect(self._on_ow_player_error)
-            if hasattr(self._ow_player, "isAvailable") and not self._ow_player.isAvailable():
-                raise RuntimeError("Thiếu plugin Qt6 Multimedia (multimedia backend) trong bản đóng gói.")
+            if need_wav and self._ow_player is not None:
+                # Release Windows file handle on QMediaPlayer before replacing WAV
+                self._ow_player.stop()
+                self._ow_player.setSource(QUrl())
 
-            self._ow_player.stop()
-            self._ow_player.setSource(QUrl.fromLocalFile(self._ow_temp_wav))
-            self._ow_duration_ms = 60000
-            self.sld_ow_seek.setRange(0, self._ow_duration_ms)
-            self.sld_ow_seek.setValue(0)
-            self.sld_ow_seek.setEnabled(True)
-            self._ow_playing = True
-            self.btn_ow_play.setText("■ Dừng")
+            import threading
+            cancel_ev = threading.Event()
+            prev_cancel = getattr(self, "_ow_prep_cancel", None)
+            if prev_cancel is not None:
+                prev_cancel.set()
+            self._ow_prep_cancel = cancel_ev
+
+            self._ow_prep_seq += 1
+            seq = self._ow_prep_seq
+            self._ow_preparing = True
             self.btn_ow_play.setEnabled(True)
-            self._ow_player.play()
-            self._ow_timer.start()
+            self.btn_ow_play.setText("■ Hủy chuẩn bị...")
+
+            task = _OwPrepTask(
+                seq=seq,
+                audio_path=audio_path,
+                srt_path=srt_path,
+                max_words=style.one_word_max_words,
+                audio_sync=style.one_word_audio_sync,
+                need_cues=need_cues,
+                cues_key=cues_key,
+                need_wav=need_wav,
+                wav_path=self._ow_temp_wav,
+                wav_key=wav_key,
+                cancel_event=cancel_ev,
+            )
+            task.signals.ready.connect(self._on_ow_prep_ready)
+            task.signals.failed.connect(self._on_ow_prep_failed)
+            self._bg_pool.start(task)
         except Exception as exc:
             self._stop_one_word_preview()
             QMessageBox.warning(self, "Nghe thử 60s", f"Lỗi chuẩn bị nghe thử: {exc}")
+
+    def _on_ow_prep_ready(self, seq: int, payload: dict):
+        created_wav = payload.get("created_wav", "")
+        if getattr(self, "_closing", False) or seq != self._ow_prep_seq:
+            if created_wav and created_wav != getattr(self, "_ow_temp_wav", ""):
+                try:
+                    if os.path.exists(created_wav):
+                        os.unlink(created_wav)
+                except OSError:
+                    pass
+                _OW_TEMP_WAV_PATHS.discard(created_wav)
+            return
+        self._ow_preparing = False
+        if payload.get("cues") is not None:
+            self._ow_cues = payload["cues"]
+            self._ow_starts = payload["starts"]
+            self._ow_cache_key = payload["cues_key"]
+        if payload.get("wav_key") is not None:
+            old_wav = getattr(self, "_ow_temp_wav", "")
+            new_wav = payload.get("wav_path", "")
+            if old_wav and old_wav != new_wav:
+                try:
+                    if os.path.exists(old_wav):
+                        os.unlink(old_wav)
+                except OSError:
+                    pass
+                _OW_TEMP_WAV_PATHS.discard(old_wav)
+            self._ow_temp_wav = new_wav
+            self._ow_wav_key = payload["wav_key"]
+        try:
+            self._start_ow_playback()
+        except Exception as exc:
+            self._stop_one_word_preview()
+            QMessageBox.warning(self, "Nghe thử 60s", f"Lỗi chuẩn bị nghe thử: {exc}")
+
+    def _on_ow_prep_failed(self, seq: int, err_msg: str):
+        if getattr(self, "_closing", False) or seq != self._ow_prep_seq:
+            return
+        self._ow_preparing = False
+        self._stop_one_word_preview()
+        QMessageBox.warning(self, "Nghe thử 60s", f"Lỗi chuẩn bị nghe thử: {err_msg}")
+
+    def _start_ow_playback(self):
+        from PyQt6.QtCore import QUrl
+        from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+
+        if self._ow_player is None:
+            self._ow_audio_output = QAudioOutput(self)
+            self._ow_audio_output.setVolume(1.0)
+            self._ow_player = QMediaPlayer(self)
+            self._ow_player.setAudioOutput(self._ow_audio_output)
+            self._ow_player.errorOccurred.connect(self._on_ow_player_error)
+        if hasattr(self._ow_player, "isAvailable") and not self._ow_player.isAvailable():
+            raise RuntimeError("Thiếu plugin Qt6 Multimedia (multimedia backend) trong bản đóng gói.")
+
+        self._ow_player.stop()
+        self._ow_player.setSource(QUrl.fromLocalFile(self._ow_temp_wav))
+        self._ow_duration_ms = 60000
+        self._ow_last_time_str = ""
+        self.sld_ow_seek.setRange(0, self._ow_duration_ms)
+        self.sld_ow_seek.setValue(0)
+        self.sld_ow_seek.setEnabled(True)
+        self._ow_playing = True
+        self.btn_ow_play.setText("■ Dừng")
+        self.btn_ow_play.setEnabled(True)
+        self._ow_player.play()
+        self._ow_timer.start()
 
     def _on_ow_player_error(self, error, error_string: str = ""):
         if getattr(self, "_ow_playing", False):
@@ -3091,16 +3681,28 @@ class MainWindow(QMainWindow):
             return
         if not self.sld_ow_seek.isSliderDown():
             self.sld_ow_seek.setValue(pos)
-        self.lbl_ow_time.setText(f"{self._fmt_mmss(pos)} / {self._fmt_mmss(self._ow_duration_ms)}")
+        time_str = f"{self._fmt_mmss(pos)} / {self._fmt_mmss(self._ow_duration_ms)}"
+        if time_str != self._ow_last_time_str:
+            self._ow_last_time_str = time_str
+            self.lbl_ow_time.setText(time_str)
         self.preview_widget.set_override_text(self._lookup_ow_word(pos))
 
     def _on_ow_seek_moved(self, pos_ms: int):
         if self._ow_player is not None and self._ow_playing:
             self._ow_player.setPosition(int(pos_ms))
-            self.lbl_ow_time.setText(f"{self._fmt_mmss(pos_ms)} / {self._fmt_mmss(self._ow_duration_ms)}")
+            time_str = f"{self._fmt_mmss(pos_ms)} / {self._fmt_mmss(self._ow_duration_ms)}"
+            if time_str != self._ow_last_time_str:
+                self._ow_last_time_str = time_str
+                self.lbl_ow_time.setText(time_str)
             self.preview_widget.set_override_text(self._lookup_ow_word(int(pos_ms)))
 
     def _stop_one_word_preview(self, cleanup_temp: bool = False):
+        self._ow_prep_seq = getattr(self, "_ow_prep_seq", 0) + 1
+        prev_cancel = getattr(self, "_ow_prep_cancel", None)
+        if prev_cancel is not None:
+            prev_cancel.set()
+            self._ow_prep_cancel = None
+        self._ow_preparing = False
         self._ow_playing = False
         if hasattr(self, "_ow_timer"):
             self._ow_timer.stop()
@@ -3121,21 +3723,35 @@ class MainWindow(QMainWindow):
             self.sld_ow_seek.setValue(0)
             self.sld_ow_seek.setEnabled(False)
         if hasattr(self, "lbl_ow_time"):
+            self._ow_last_time_str = "0:00 / 1:00"
             self.lbl_ow_time.setText("0:00 / 1:00")
         if cleanup_temp and getattr(self, "_ow_temp_wav", ""):
+            tmp_path = self._ow_temp_wav
             try:
-                if os.path.exists(self._ow_temp_wav):
-                    os.unlink(self._ow_temp_wav)
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
             except OSError:
                 pass
+            _OW_TEMP_WAV_PATHS.discard(tmp_path)
             self._ow_temp_wav = ""
+            self._ow_wav_key = None
             self._ow_cache_key = None
 
     def closeEvent(self, event):
-        self._stop_one_word_preview(cleanup_temp=True)
-        self._save_timer.stop()
+        self._closing = True
+        if hasattr(self, "_shutdown_event"):
+            self._shutdown_event.set()
+        for timer_attr in ("_save_timer", "_bg_probe_timer", "_license_timer", "_ow_timer"):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None:
+                timer.stop()
+        self._stop_one_word_preview(cleanup_temp=False)
         self._save_settings()
         self.frame_pool.clear()
+        self._bg_pool.clear()
+        self.frame_pool.waitForDone(1000)
+        self._bg_pool.waitForDone(1000)
+        self._stop_one_word_preview(cleanup_temp=True)
         if self._worker and self._worker.isRunning():
             self._worker.abort()
             self._worker.wait(3000)

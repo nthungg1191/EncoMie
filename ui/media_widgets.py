@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import tempfile
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, QRunnable, Qt, pyqtSignal
@@ -251,8 +250,8 @@ class PairTable(QTableWidget):
 
 def _extract_video_frame(video_path: str, timestamp: str | None = None) -> QImage | None:
     """
-    Extract a single frame from a video file using ffmpeg.
-    Returns a QImage, or None on failure.
+    Extract a single frame from a video file using ffmpeg piped directly to stdout
+    as BMP (zero temp files). Returns a QImage, or None on failure.
     Uses the middle of the video by default (more representative than start).
     """
     if not os.path.exists(video_path):
@@ -260,6 +259,7 @@ def _extract_video_frame(video_path: str, timestamp: str | None = None) -> QImag
 
     ffmpeg_path = get_ffmpeg_path()
     ffprobe_path = get_ffprobe_path()
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
     try:
         if timestamp is None:
@@ -270,34 +270,41 @@ def _extract_video_frame(video_path: str, timestamp: str | None = None) -> QImag
                     "-of", "default=noprint_wrappers=1:nokey=1",
                     video_path,
                 ],
-                capture_output=True, encoding="utf-8", errors="replace", timeout=10,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                creationflags=creationflags,
             )
             try:
                 duration = float(probe_result.stdout.strip())
-                timestamp = max(1.0, duration / 2)
+                timestamp = duration / 2.0 if duration > 0 else 0.0
             except (ValueError, OSError):
                 timestamp = 5.0
 
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-            tmp_path = tmp.name
-
         cmd = [
-            ffmpeg_path, "-y",
+            ffmpeg_path,
+            "-v", "error",
             "-ss", str(timestamp),
             "-i", video_path,
             "-frames:v", "1",
-            "-q:v", "2",
-            tmp_path,
+            "-f", "image2pipe",
+            "-vcodec", "bmp",
+            "-",
         ]
         result = subprocess.run(
-            cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+            cmd,
+            capture_output=True,
+            timeout=30,
+            creationflags=creationflags,
         )
-        if result.returncode != 0 or not os.path.exists(tmp_path):
+        if result.returncode != 0 or not result.stdout:
             return None
 
-        img = QImage(tmp_path)
-        os.unlink(tmp_path)
-        return img if not img.isNull() else None
+        img = QImage()
+        if not img.loadFromData(result.stdout, "BMP") or img.isNull():
+            return None
+        return img
     except Exception:
         return None
 
@@ -313,6 +320,15 @@ class FrameExtractTask(QRunnable):
         self.signals = FrameExtractSignals()
 
     def run(self):
-        img = _extract_video_frame(self.video_path)
-        if img and not img.isNull():
-            self.signals.loaded.emit(self.video_path, img)
+        img = QImage()
+        try:
+            extracted = _extract_video_frame(self.video_path)
+            if extracted is not None and not extracted.isNull():
+                img = extracted
+        except Exception:
+            img = QImage()
+        finally:
+            try:
+                self.signals.loaded.emit(self.video_path, img)
+            except RuntimeError:
+                pass
