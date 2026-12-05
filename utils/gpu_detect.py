@@ -1,8 +1,11 @@
 """Utility: detect NVIDIA GPU, NVENC support, and system resources via FFmpeg / nvidia-smi."""
 
 import subprocess
+import sys
 
 from core.app_paths import get_bin_dir, get_ffmpeg_path, get_ffprobe_path
+
+_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 LOCAL_BIN_DIR = get_bin_dir()
 FFMPEG_PATH = get_ffmpeg_path()
@@ -45,16 +48,16 @@ def detect_gpu() -> dict:
 
 def check_ffmpeg() -> bool:
     try:
-        subprocess.run([FFMPEG_PATH, "-version"], capture_output=True, timeout=5)
-        return True
+        result = subprocess.run([FFMPEG_PATH, "-version"], capture_output=True, timeout=5, creationflags=_NO_WINDOW)
+        return result.returncode == 0
     except Exception:
         return False
 
 
 def check_ffprobe() -> bool:
     try:
-        subprocess.run([FFPROBE_PATH, "-version"], capture_output=True, timeout=5)
-        return True
+        result = subprocess.run([FFPROBE_PATH, "-version"], capture_output=True, timeout=5, creationflags=_NO_WINDOW)
+        return result.returncode == 0
     except Exception:
         return False
 

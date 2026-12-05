@@ -1,14 +1,20 @@
-"""Persist user settings to a JSON file next to the script."""
+"""Persist user settings to a JSON file (portable when writable, %APPDATA% fallback)."""
 
 import json
+import logging
+import sys
 from pathlib import Path
 
-import sys
+from core.app_paths import atomic_write_json, file_lock, is_frozen_build, resolve_writable_data_file
 
-if getattr(sys, 'frozen', False):
-    SETTINGS_PATH = Path(sys.executable).parent / "settings.json"
-else:
-    SETTINGS_PATH = Path(__file__).parent.parent / "settings.json"
+logger = logging.getLogger(__name__)
+
+_LEGACY_DIR = (
+    Path(sys.executable).parent
+    if is_frozen_build()
+    else Path(__file__).resolve().parent.parent
+)
+SETTINGS_PATH = resolve_writable_data_file("settings.json", legacy_dir=_LEGACY_DIR)
 
 DEFAULTS = {
     "bg_folder": "",
@@ -93,17 +99,20 @@ def load() -> dict:
         try:
             with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                logger.warning("[Settings] Settings file %s does not contain a JSON object; using defaults.", SETTINGS_PATH)
+                return dict(DEFAULTS)
             # Merge with defaults so new keys always exist
             merged = {**DEFAULTS, **data}
             return merged
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("[Settings] Failed to load %s (%s); using defaults.", SETTINGS_PATH, e)
     return dict(DEFAULTS)
 
 
 def save(settings: dict):
     try:
-        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
+        with file_lock(SETTINGS_PATH.with_suffix(".lock"), timeout_s=3.0):
+            atomic_write_json(SETTINGS_PATH, settings, indent=2)
     except Exception as e:
-        print(f"[Settings] Cannot save: {e}")
+        logger.warning("[Settings] Cannot save %s: %s", SETTINGS_PATH, e)
