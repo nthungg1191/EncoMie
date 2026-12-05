@@ -1,7 +1,11 @@
 import os
+import sys
+import hmac
 import json
 import time
 import uuid
+import hashlib
+import logging
 import platform
 import requests
 from enum import Enum
@@ -10,6 +14,8 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Optional, Dict, Any
 
+from core.app_paths import app_data_dir, atomic_write_json, file_lock, is_frozen_build
+from core.version import APP_VERSION
 from core.security import (
     is_debugger_present,
     scan_suspicious_processes,
@@ -24,6 +30,8 @@ from core.hardware_id import (
     get_legacy_machine_id,
     get_smbios_uuid,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class LicenseStatus(Enum):
@@ -82,7 +90,12 @@ class LicenseManager:
     HEARTBEAT_COALESCE_MS = 600_000
 
     def __init__(self, api_url: Optional[str] = None):
-        raw_url = api_url or os.environ.get("LICENSE_API_URL", self.DEFAULT_API_URL)
+        if api_url:
+            raw_url = api_url
+        elif not is_frozen_build():
+            raw_url = os.environ.get("LICENSE_API_URL", self.DEFAULT_API_URL)
+        else:
+            raw_url = self.DEFAULT_API_URL
         self.API_BASE_URL = raw_url.rstrip("/")
         self._machine_id = self.get_machine_id()
         self._legacy_machine_id = self.get_legacy_machine_id()
@@ -120,47 +133,201 @@ class LicenseManager:
     # ------------------------------------------------------------------ #
 
     def _get_cache_filepath(self) -> Path:
-        from core.app_paths import app_data_dir
         return app_data_dir() / "license.json"
 
-    def _save_cache(self, key: str, token: str, machine_id: Optional[str] = None):
-        mid = machine_id or self._machine_id
-        try:
-            saved_at = datetime.now().isoformat()
-            checksum = compute_cache_hmac(key, mid, saved_at, token)
-            payload = {"key": key, "machine_id": mid, "token": token,
-                       "saved_at": saved_at, "checksum": checksum}
-            with open(self._cache_file, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-        except Exception as e:
-            print(f"[LicenseManager] Warning: failed to save cache: {e}")
+    def _cache_lock_path(self) -> Path:
+        return self._cache_file.with_suffix(".lock")
 
-    def _load_cache(self) -> Optional[Dict[str, Any]]:
-        if not self._cache_file.exists():
-            return None
-        try:
-            with open(self._cache_file, "r", encoding="utf-8") as f:
-                payload = json.load(f)
-            key = payload.get("key", "")
-            token = payload.get("token", "")
-            saved_at = payload.get("saved_at", "")
-            expected = compute_cache_hmac(key, payload.get("machine_id", ""), saved_at, token)
-            if not payload.get("checksum") or expected != payload.get("checksum"):
-                print("[Security] Local license cache checksum mismatch - file was edited.")
-                self._clear_cache()
-                return None
-            return payload
-        except Exception as e:
-            print(f"[LicenseManager] Cache unreadable ({e}); clearing.")
-            self._clear_cache()
-            return None
-
-    def _clear_cache(self):
+    def _clear_cache_unlocked(self):
         try:
             if self._cache_file.exists():
                 self._cache_file.unlink()
         except Exception as e:
-            print(f"[LicenseManager] Failed to clear cache: {e}")
+            logger.warning("[LicenseManager] Failed to clear cache: %s", e)
+
+    def _save_cache(
+        self,
+        key: str,
+        token: str,
+        machine_id: Optional[str] = None,
+        max_seen_ms: Optional[int] = None,
+    ):
+        mid = machine_id or self._machine_id
+        try:
+            with file_lock(self._cache_lock_path()):
+                existing_max_seen = 0
+                if self._cache_file.exists():
+                    try:
+                        existing = json.loads(self._cache_file.read_text(encoding="utf-8"))
+                        if isinstance(existing, dict) and existing.get("max_seen_ms") is not None:
+                            existing_max_seen = int(existing["max_seen_ms"])
+                    except Exception:
+                        existing_max_seen = 0
+
+                new_max_seen = max(existing_max_seen, int(max_seen_ms or 0), int(time.time() * 1000))
+                saved_at = datetime.now().isoformat()
+                checksum = compute_cache_hmac(key, mid, saved_at, token, max_seen_ms=new_max_seen)
+                payload = {
+                    "key": key,
+                    "machine_id": mid,
+                    "token": token,
+                    "saved_at": saved_at,
+                    "max_seen_ms": new_max_seen,
+                    "checksum": checksum,
+                }
+                atomic_write_json(self._cache_file, payload, indent=2)
+        except Exception as e:
+            logger.warning("[LicenseManager] Warning: failed to save cache: %s", e)
+
+    def _update_cache_if_key_matches(
+        self,
+        expected_key: str,
+        token: str,
+        machine_id: Optional[str] = None,
+        max_seen_ms: Optional[int] = None,
+    ) -> bool:
+        """
+        Conditionally refresh license.json ONLY if the file still exists and
+        still holds `expected_key`. Prevents an in-flight /verify response from
+        resurrecting a deactivated cache or clobbering a newly activated key.
+        """
+        mid = machine_id or self._machine_id
+        try:
+            with file_lock(self._cache_lock_path()):
+                if not self._cache_file.exists():
+                    return False
+                try:
+                    existing = json.loads(self._cache_file.read_text(encoding="utf-8"))
+                except Exception:
+                    return False
+                if not isinstance(existing, dict) or existing.get("key") != expected_key:
+                    return False
+
+                try:
+                    existing_max_seen = int(existing.get("max_seen_ms") or 0)
+                except (TypeError, ValueError):
+                    existing_max_seen = 0
+
+                new_max_seen = max(existing_max_seen, int(max_seen_ms or 0), int(time.time() * 1000))
+                saved_at = datetime.now().isoformat()
+                checksum = compute_cache_hmac(expected_key, mid, saved_at, token, max_seen_ms=new_max_seen)
+                payload = {
+                    "key": expected_key,
+                    "machine_id": mid,
+                    "token": token,
+                    "saved_at": saved_at,
+                    "max_seen_ms": new_max_seen,
+                    "checksum": checksum,
+                }
+                atomic_write_json(self._cache_file, payload, indent=2)
+                return True
+        except Exception as e:
+            logger.warning("[LicenseManager] Failed conditional cache update: %s", e)
+            return True
+
+    def _advance_max_seen_ms(self, expected_key: str, new_now_ms: int) -> None:
+        """
+        Persist a monotonically advancing high-water timestamp while offline so
+        rolling the OS clock back after extended offline use is detected.
+        """
+        try:
+            with file_lock(self._cache_lock_path()):
+                if not self._cache_file.exists():
+                    return
+                try:
+                    existing = json.loads(self._cache_file.read_text(encoding="utf-8"))
+                except Exception:
+                    return
+                if not isinstance(existing, dict) or existing.get("key") != expected_key:
+                    return
+
+                key = existing.get("key", "")
+                token = existing.get("token", "")
+                saved_at = existing.get("saved_at", "")
+                mid = existing.get("machine_id", "")
+                stored_checksum = existing.get("checksum")
+                if not isinstance(stored_checksum, str) or not stored_checksum:
+                    return
+
+                has_max_seen = "max_seen_ms" in existing and existing.get("max_seen_ms") is not None
+                try:
+                    cur_max_seen = int(existing["max_seen_ms"]) if has_max_seen else None
+                except (TypeError, ValueError):
+                    return
+
+                expected_hmac = compute_cache_hmac(key, mid, saved_at, token, max_seen_ms=cur_max_seen)
+                if not hmac.compare_digest(expected_hmac, stored_checksum):
+                    return
+
+                if cur_max_seen is not None and new_now_ms <= cur_max_seen:
+                    return
+
+                updated_max_seen = max(cur_max_seen or 0, int(new_now_ms))
+                existing["max_seen_ms"] = updated_max_seen
+                existing["checksum"] = compute_cache_hmac(
+                    key, mid, saved_at, token, max_seen_ms=updated_max_seen
+                )
+                atomic_write_json(self._cache_file, existing, indent=2)
+        except Exception as e:
+            logger.warning("[LicenseManager] Failed to advance offline max_seen_ms: %s", e)
+
+    def _load_cache(self) -> Optional[Dict[str, Any]]:
+        try:
+            with file_lock(self._cache_lock_path()):
+                if not self._cache_file.exists():
+                    return None
+                try:
+                    raw_text = self._cache_file.read_text(encoding="utf-8")
+                except OSError as e:
+                    logger.warning("[LicenseManager] Cache temporarily unreadable (%s); keeping file.", e)
+                    return None
+
+                try:
+                    payload = json.loads(raw_text)
+                except (json.JSONDecodeError, ValueError) as e:
+                    logger.warning("[LicenseManager] Cache JSON corrupt (%s); clearing.", e)
+                    self._clear_cache_unlocked()
+                    return None
+
+                if not isinstance(payload, dict):
+                    logger.warning("[LicenseManager] Cache payload is not a dict; clearing.")
+                    self._clear_cache_unlocked()
+                    return None
+
+                key = payload.get("key", "")
+                token = payload.get("token", "")
+                saved_at = payload.get("saved_at", "")
+                mid = payload.get("machine_id", "")
+                stored_checksum = payload.get("checksum")
+                if not isinstance(stored_checksum, str) or not stored_checksum:
+                    logger.warning("[Security] Local license cache missing checksum; clearing.")
+                    self._clear_cache_unlocked()
+                    return None
+
+                has_max_seen = "max_seen_ms" in payload and payload.get("max_seen_ms") is not None
+                try:
+                    max_seen_val = int(payload["max_seen_ms"]) if has_max_seen else None
+                except (TypeError, ValueError):
+                    logger.warning("[Security] Local license cache has invalid max_seen_ms; clearing.")
+                    self._clear_cache_unlocked()
+                    return None
+
+                expected = compute_cache_hmac(key, mid, saved_at, token, max_seen_ms=max_seen_val)
+                if not hmac.compare_digest(expected, stored_checksum):
+                    logger.warning("[Security] Local license cache checksum mismatch - file was edited.")
+                    self._clear_cache_unlocked()
+                    return None
+                return payload
+        except (TimeoutError, OSError) as e:
+            logger.warning("[LicenseManager] Cache lock/IO error (%s); keeping file.", e)
+            return None
+
+    def _clear_cache(self):
+        try:
+            with file_lock(self._cache_lock_path()):
+                self._clear_cache_unlocked()
+        except Exception as e:
+            logger.warning("[LicenseManager] Failed to clear cache: %s", e)
 
     # ------------------------------------------------------------------ #
     # Helpers
@@ -209,21 +376,83 @@ class LicenseManager:
             raw_data=claims,
         )
 
-    def _validate_claims(self, key: str, claims: Dict[str, Any]) -> Optional[LicenseInfo]:
+    def _validate_claims(
+        self,
+        key: str,
+        claims: Dict[str, Any],
+        *,
+        check_token_exp: bool = False,
+    ) -> Optional[LicenseInfo]:
         """Return a non-VALID LicenseInfo if the token claims fail a local check, else None."""
         claimed_mid = claims.get("machine_id")
         valid_mids = {self._machine_id, self._legacy_machine_id}
         if claimed_mid not in valid_mids:
-            return LicenseInfo(status=LicenseStatus.INVALID, key=key,
-                               raw_data={"error": {"message": "License token is bound to another machine."}})
+            return LicenseInfo(
+                status=LicenseStatus.INVALID,
+                key=key,
+                raw_data={"error": {"message": "License token is bound to another machine."}},
+            )
+
+        claimed_key_hash = claims.get("key_hash")
+        if claimed_key_hash is not None:
+            expected_key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
+            if not hmac.compare_digest(expected_key_hash, str(claimed_key_hash).lower()):
+                return LicenseInfo(
+                    status=LicenseStatus.INVALID,
+                    key=key,
+                    raw_data={"error": {"message": "License token key binding mismatch."}},
+                )
+
         status = str(claims.get("status", "")).lower()
         if status == "revoked":
             return LicenseInfo(status=LicenseStatus.REVOKED, key=key)
+        if status == "expired":
+            return LicenseInfo(
+                status=LicenseStatus.EXPIRED,
+                key=key,
+                expires_at=_dt_from_ms(claims.get("license_expires_at")),
+            )
+        if status != "active":
+            return LicenseInfo(
+                status=LicenseStatus.INVALID,
+                key=key,
+                raw_data={"error": {"message": f"Invalid license token status: {status!r}"}},
+            )
+
         now_ms = int(time.time() * 1000)
         lic_exp = claims.get("license_expires_at")
-        if lic_exp and now_ms > lic_exp:
-            return LicenseInfo(status=LicenseStatus.EXPIRED, key=key,
-                               expires_at=_dt_from_ms(lic_exp))
+        if lic_exp is not None:
+            try:
+                lic_exp_ms = int(lic_exp)
+            except (TypeError, ValueError):
+                return LicenseInfo(
+                    status=LicenseStatus.INVALID,
+                    key=key,
+                    raw_data={"error": {"message": "Invalid license_expires_at claim."}},
+                )
+            if lic_exp_ms > 0 and now_ms > lic_exp_ms:
+                return LicenseInfo(
+                    status=LicenseStatus.EXPIRED,
+                    key=key,
+                    expires_at=_dt_from_ms(lic_exp_ms),
+                )
+
+        if check_token_exp:
+            raw_exp = claims.get("exp")
+            if isinstance(raw_exp, bool) or not isinstance(raw_exp, (int, float)) or int(raw_exp) <= 0:
+                return LicenseInfo(
+                    status=LicenseStatus.INVALID,
+                    key=key,
+                    raw_data={"error": {"message": "Invalid or missing token exp claim."}},
+                )
+            exp_ms = int(raw_exp)
+            if exp_ms <= now_ms:
+                return LicenseInfo(
+                    status=LicenseStatus.EXPIRED,
+                    key=key,
+                    token_expires_at=_dt_from_ms(exp_ms),
+                    raw_data={"error": {"message": "Server returned an expired license token."}},
+                )
         return None
 
     # ------------------------------------------------------------------ #
@@ -240,26 +469,49 @@ class LicenseManager:
             return LicenseInfo(status=LicenseStatus.INVALID)
 
         try:
-            resp = requests.post(f"{self.API_BASE_URL}/api/license/activate",
-                                 json=self._signed_body(clean_key, {"app_version": "1.0.0"}), timeout=10)
+            resp = requests.post(
+                f"{self.API_BASE_URL}/api/license/activate",
+                json=self._signed_body(clean_key, {"app_version": APP_VERSION}),
+                timeout=(4, 8),
+            )
+            if resp.status_code >= 500:
+                logger.warning("[LicenseManager] Activation HTTP %s", resp.status_code)
+                return LicenseInfo(status=LicenseStatus.SERVER_ERROR)
             data = resp.json()
-        except requests.RequestException as e:
-            print(f"[LicenseManager] Activation network error: {e}")
+        except (requests.RequestException, ValueError) as e:
+            logger.warning("[LicenseManager] Activation network/parse error: %s", e)
+            return LicenseInfo(status=LicenseStatus.SERVER_ERROR)
+
+        if not isinstance(data, dict):
+            logger.warning("[LicenseManager] Activation returned non-dict JSON")
             return LicenseInfo(status=LicenseStatus.SERVER_ERROR)
 
         if resp.status_code == 200 and data.get("success"):
-            token = data.get("data", {}).get("token", "")
+            data_obj = data.get("data") if isinstance(data.get("data"), dict) else {}
+            token = data_obj.get("token", "")
             claims = verify_license_token(token)
             if not claims:
-                return LicenseInfo(status=LicenseStatus.SECURITY_VIOLATION,
-                                   raw_data={"error": {"message": "Server response signature invalid. Possible proxy interception."}})
-            bad = self._validate_claims(clean_key, claims)
+                return LicenseInfo(
+                    status=LicenseStatus.SECURITY_VIOLATION,
+                    raw_data={"error": {"message": "Server response signature invalid. Possible proxy interception."}},
+                )
+            bad = self._validate_claims(clean_key, claims, check_token_exp=True)
             if bad:
                 return bad
-            self._save_cache(clean_key, token)
+            try:
+                iat_val = int(claims.get("iat") or 0) or None
+            except (TypeError, ValueError):
+                iat_val = None
+            self._save_cache(
+                clean_key,
+                token,
+                machine_id=claims.get("machine_id", self._machine_id),
+                max_seen_ms=iat_val,
+            )
             return self._info_from_token(clean_key, claims)
 
-        err_code = data.get("error", {}).get("code", "")
+        err_obj = data.get("error") if isinstance(data.get("error"), dict) else {}
+        err_code = err_obj.get("code", "")
         if err_code == "LICENSE_REVOKED":
             self._clear_cache()
             return LicenseInfo(status=LicenseStatus.REVOKED, raw_data=data)
@@ -279,7 +531,7 @@ class LicenseManager:
         cached_key = cached.get("key", "")
         claims = verify_license_token(cached.get("token", ""))
         if not claims:
-            print("[Security] Cached license token failed signature verification; clearing.")
+            logger.warning("[Security] Cached license token failed signature verification; clearing.")
             self._clear_cache()
             return LicenseInfo(status=LicenseStatus.NOT_FOUND)
 
@@ -289,11 +541,32 @@ class LicenseManager:
                 self._clear_cache()
             return bad
 
+        try:
+            max_seen_ms = int(cached.get("max_seen_ms") or 0)
+        except (TypeError, ValueError):
+            max_seen_ms = 0
+        try:
+            iat_ms = int(claims.get("iat") or 0)
+        except (TypeError, ValueError):
+            iat_ms = 0
+        try:
+            exp_ms = int(claims.get("exp") or 0)
+        except (TypeError, ValueError):
+            exp_ms = 0
+
         # Coalesce: skip the round-trip if the shared cache was refreshed very
         # recently — by this process's own last check, or another instance's.
+        now_ms = int(time.time() * 1000)
+        age_ms = now_ms - iat_ms
+        clock_ok = (max_seen_ms <= 0) or (now_ms >= max_seen_ms - 120_000)
         if not force_refresh:
-            age_ms = int(time.time() * 1000) - int(claims.get("iat", 0))
-            if 0 <= age_ms < self.HEARTBEAT_COALESCE_MS:
+            if (
+                exp_ms > now_ms
+                and -60_000 <= age_ms < self.HEARTBEAT_COALESCE_MS
+                and clock_ok
+            ):
+                if now_ms > max_seen_ms + 60_000:
+                    self._advance_max_seen_ms(cached_key, now_ms)
                 return self._info_from_token(cached_key, claims, offline=False)
 
         # Hỗ trợ máy cũ: nếu token trong máy đã cấp cho legacy machine_id,
@@ -307,48 +580,94 @@ class LicenseManager:
             resp = requests.post(
                 f"{self.API_BASE_URL}/api/license/verify",
                 json=self._signed_body(cached_key, extra=extra_payload, machine_id_override=target_mid),
-                timeout=8,
+                timeout=(3, 5),
             )
-            data = resp.json()
+            if resp.status_code >= 500:
+                logger.warning("[LicenseManager] Verify HTTP %s; falling back to offline token.", resp.status_code)
+            else:
+                data = resp.json()
+                if isinstance(data, dict):
+                    if resp.status_code == 200 and data.get("success"):
+                        data_obj = data.get("data") if isinstance(data.get("data"), dict) else {}
+                        token = data_obj.get("token", "")
+                        new_claims = verify_license_token(token)
+                        if not new_claims:
+                            return LicenseInfo(
+                                status=LicenseStatus.SECURITY_VIOLATION,
+                                key=cached_key,
+                                raw_data={"error": {"message": "Server response signature invalid."}},
+                            )
+                        nbad = self._validate_claims(cached_key, new_claims, check_token_exp=True)
+                        if nbad:
+                            if nbad.status in (LicenseStatus.REVOKED, LicenseStatus.INVALID):
+                                self._clear_cache()
+                            return nbad
+                        new_token_mid = new_claims.get("machine_id", target_mid)
+                        try:
+                            new_iat_ms = int(new_claims.get("iat") or 0)
+                        except (TypeError, ValueError):
+                            new_iat_ms = 0
+                        updated = self._update_cache_if_key_matches(
+                            cached_key,
+                            token,
+                            machine_id=new_token_mid,
+                            max_seen_ms=max(new_iat_ms, int(time.time() * 1000)),
+                        )
+                        if not updated:
+                            logger.info(
+                                "[LicenseManager] Skipped stale /verify cache write; cache was cleared or key changed."
+                            )
+                            return LicenseInfo(status=LicenseStatus.NOT_FOUND)
+                        return self._info_from_token(cached_key, new_claims)
 
-            if resp.status_code == 200 and data.get("success"):
-                token = data.get("data", {}).get("token", "")
-                new_claims = verify_license_token(token)
-                if not new_claims:
-                    return LicenseInfo(status=LicenseStatus.SECURITY_VIOLATION, key=cached_key,
-                                       raw_data={"error": {"message": "Server response signature invalid."}})
-                nbad = self._validate_claims(cached_key, new_claims)
-                if nbad:
-                    if nbad.status in (LicenseStatus.REVOKED, LicenseStatus.INVALID):
+                    err_obj = data.get("error") if isinstance(data.get("error"), dict) else {}
+                    err_code = err_obj.get("code", "")
+                    if err_code == "LICENSE_REVOKED":
                         self._clear_cache()
-                    return nbad
-                new_token_mid = new_claims.get("machine_id", target_mid)
-                self._save_cache(cached_key, token, machine_id=new_token_mid)
-                return self._info_from_token(cached_key, new_claims)
+                        return LicenseInfo(status=LicenseStatus.REVOKED, key=cached_key)
+                    if err_code == "LICENSE_EXPIRED":
+                        return LicenseInfo(
+                            status=LicenseStatus.EXPIRED,
+                            key=cached_key,
+                            expires_at=_dt_from_ms(claims.get("license_expires_at")),
+                        )
+                    if err_code in ("MACHINE_MISMATCH", "INVALID_KEY", "NOT_ACTIVATED"):
+                        self._clear_cache()
+                        return LicenseInfo(status=LicenseStatus.INVALID, key=cached_key)
+                    # Unknown server error -> fall through to offline check.
+        except (requests.RequestException, ValueError) as e:
+            logger.warning("[LicenseManager] Verify network/parse error (%s); falling back to offline token.", e)
 
-            err_code = data.get("error", {}).get("code", "")
-            if err_code == "LICENSE_REVOKED":
-                self._clear_cache()
-                return LicenseInfo(status=LicenseStatus.REVOKED, key=cached_key)
-            if err_code == "LICENSE_EXPIRED":
-                return LicenseInfo(status=LicenseStatus.EXPIRED, key=cached_key,
-                                   expires_at=_dt_from_ms(claims.get("license_expires_at")))
-            if err_code in ("MACHINE_MISMATCH", "INVALID_KEY", "NOT_ACTIVATED"):
-                self._clear_cache()
-                return LicenseInfo(status=LicenseStatus.INVALID, key=cached_key)
-            # Unknown server error -> fall through to offline check.
-
-        except requests.RequestException:
-            pass  # offline path below
-
-        # ---- Offline: the signed token's exp is the only clock ----
+        # ---- Offline: check anti-clock-rollback and signed token exp ----
         now_ms = int(time.time() * 1000)
-        if claims.get("exp", 0) > now_ms:
+        rollback_vs_cache = max_seen_ms > 0 and now_ms < max_seen_ms - 120_000
+        rollback_vs_iat = iat_ms > 0 and now_ms < iat_ms - 120_000
+        if rollback_vs_cache or rollback_vs_iat:
+            logger.warning(
+                "[Security] Clock rollback detected while offline (now=%s, max_seen=%s, iat=%s).",
+                now_ms,
+                max_seen_ms,
+                iat_ms,
+            )
+            return LicenseInfo(
+                status=LicenseStatus.EXPIRED,
+                key=cached_key,
+                token_expires_at=_dt_from_ms(exp_ms),
+                raw_data={"error": {"message": "Phát hiện đồng hồ hệ thống bị lùi; cần kết nối internet để xác thực lại."}},
+            )
+
+        # Persist advancing offline high-water mark (including when expired)
+        # so rolling the OS clock backward afterward cannot resurrect the token.
+        if now_ms > max_seen_ms + 60_000:
+            self._advance_max_seen_ms(cached_key, now_ms)
+
+        if exp_ms > now_ms:
             return self._info_from_token(cached_key, claims, offline=True)
 
         return LicenseInfo(
-            status=LicenseStatus.EXPIRED, key=cached_key,
-            token_expires_at=_dt_from_ms(claims.get("exp")),
+            status=LicenseStatus.EXPIRED,
+            key=cached_key,
+            token_expires_at=_dt_from_ms(exp_ms),
             raw_data={"error": {"message": "Bản quyền cần kết nối internet để xác thực lại."}},
         )
 
@@ -364,7 +683,7 @@ class LicenseManager:
             resp = requests.post(
                 f"{self.API_BASE_URL}/api/license/deactivate",
                 json=self._signed_body(cached_key, machine_id_override=target_mid),
-                timeout=8,
+                timeout=(3, 5),
             )
             self._clear_cache()
             return resp.status_code == 200

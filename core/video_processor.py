@@ -10,12 +10,17 @@ import os
 import re
 import sys
 import json
+import queue
+import shutil
 import struct
 import random
 import logging
+import tempfile
 import threading
+import contextlib
 import subprocess
 import shlex
+from collections import OrderedDict
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Optional
@@ -30,11 +35,21 @@ VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
 # needed. So it's only emitted when running from source (an IDE, sys.frozen is
 # unset) or when a support session explicitly opts in with ENCOMIE_DEBUG=1;
 # the packaged app's default log stays to status/progress/error detail only.
-_DEV_MODE = bool(os.environ.get("ENCOMIE_DEBUG")) or not getattr(sys, "frozen", False)
+from core.app_paths import is_frozen_build as _is_frozen_build
+
+_DEV_MODE = bool(os.environ.get("ENCOMIE_DEBUG")) or not _is_frozen_build()
 
 _dbg_log = logging.getLogger("encomie.video")
+_dbg_log.propagate = False
 if _DEV_MODE:
-    logging.basicConfig(level=logging.DEBUG)
+    _dbg_log.setLevel(logging.DEBUG)
+    if not _dbg_log.handlers:
+        _dbg_handler = logging.StreamHandler()
+        _dbg_handler.setLevel(logging.DEBUG)
+        _dbg_handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+        _dbg_log.addHandler(_dbg_handler)
+else:
+    _dbg_log.setLevel(logging.WARNING)
 
 
 def _dbg(msg: str = "") -> None:
@@ -187,10 +202,13 @@ class RenderConfig:
 
 # ---------------------------------------------------------------------------
 # FFprobe helpers (cached by file path + mtime_ns + size to avoid spawning
-# ffprobe subprocesses repeatedly on shared background/layer files in batches)
+# ffprobe subprocesses repeatedly on shared background/layer files in batches;
+# only successful probes are cached so transient failures are retried cleanly)
 # ---------------------------------------------------------------------------
 
-from functools import lru_cache
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE_MAXSIZE = 256
+_PROBE_MEDIA_CACHE: OrderedDict[tuple[str, int, int], dict] = OrderedDict()
 
 
 def _file_cache_key(file_path: str) -> tuple[str, int, int] | None:
@@ -201,37 +219,50 @@ def _file_cache_key(file_path: str) -> tuple[str, int, int] | None:
         return None
 
 
-@lru_cache(maxsize=256)
-def _probe_video_stream_cached(abs_path: str, _mtime_ns: int, _size: int) -> tuple[bool, int, int]:
-    """Single ffprobe call returning (has_video, width, height)."""
-    cmd = [
-        FFPROBE_PATH, "-v", "quiet",
-        "-print_format", "json",
-        "-show_streams",
-        "-select_streams", "v:0",
-        abs_path
-    ]
+def _parse_fps_str(val) -> float:
+    """Safely parse FFmpeg FPS fraction/numeric values (e.g. '30000/1001', '60/1', '30', 30).
+    Returns 0.0 for empty, '0/0', non-positive, invalid, or > 240.0 values.
+    """
+    if val is None or isinstance(val, bool):
+        return 0.0
     try:
-        result = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=15)
-        if result.returncode == 0 and result.stdout.strip():
-            data = json.loads(result.stdout)
-            streams = data.get("streams") or []
-            if streams:
-                w = int(streams[0].get("width", 1280))
-                h = int(streams[0].get("height", 720))
-                return True, w, h
-    except Exception:
-        pass
-    return False, 1280, 720
+        if isinstance(val, (int, float)):
+            fps = float(val)
+        else:
+            s = str(val).strip()
+            if not s:
+                return 0.0
+            if "/" in s:
+                num_s, den_s = s.split("/", 1)
+                num = float(num_s.strip())
+                den = float(den_s.strip())
+                if den == 0.0:
+                    return 0.0
+                fps = num / den
+            else:
+                fps = float(s)
+    except (ValueError, TypeError, ZeroDivisionError):
+        return 0.0
+    if not (0.0 < fps <= 240.0):
+        return 0.0
+    return fps
 
 
-@lru_cache(maxsize=256)
-def _probe_duration_cached(abs_path: str, _mtime_ns: int, _size: int) -> float:
+def _parse_target_fps(fps_val) -> float:
+    """Parse target export FPS config value (string fraction or number) to float."""
+    return _parse_fps_str(fps_val)
+
+
+def _probe_media_raw(abs_path: str) -> dict:
+    """Single ffprobe call returning parsed JSON with both format and streams.
+    Raises RuntimeError on non-zero exit, empty output, or invalid JSON.
+    """
     cmd = [
         FFPROBE_PATH, "-v", "quiet",
         "-print_format", "json",
         "-show_format",
-        abs_path
+        "-show_streams",
+        abs_path,
     ]
     result = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=30)
     if result.returncode != 0:
@@ -239,33 +270,78 @@ def _probe_duration_cached(abs_path: str, _mtime_ns: int, _size: int) -> float:
     if not result.stdout.strip():
         raise RuntimeError("ffprobe output is empty")
     data = json.loads(result.stdout)
-    return float(data["format"]["duration"])
+    if not isinstance(data, dict):
+        raise RuntimeError("ffprobe returned non-object JSON")
+    return data
+
+
+def _probe_media_cached(file_path: str) -> dict:
+    """Probe media metadata via ffprobe, caching ONLY successful responses."""
+    key = _file_cache_key(file_path)
+    if key is not None:
+        with _PROBE_CACHE_LOCK:
+            cached = _PROBE_MEDIA_CACHE.get(key)
+            if cached is not None:
+                _PROBE_MEDIA_CACHE.move_to_end(key)
+                return cached
+        data = _probe_media_raw(key[0])
+        with _PROBE_CACHE_LOCK:
+            _PROBE_MEDIA_CACHE[key] = data
+            _PROBE_MEDIA_CACHE.move_to_end(key)
+            while len(_PROBE_MEDIA_CACHE) > _PROBE_CACHE_MAXSIZE:
+                _PROBE_MEDIA_CACHE.popitem(last=False)
+        return data
+    return _probe_media_raw(file_path)
+
+
+def _extract_video_stream_info(file_path: str) -> tuple[bool, int, int, float]:
+    """Return (has_video, width, height, fps) from cached unified ffprobe data."""
+    key = _file_cache_key(file_path)
+    if key is None:
+        return False, 1280, 720, 0.0
+    try:
+        data = _probe_media_cached(file_path)
+    except Exception:
+        return False, 1280, 720, 0.0
+    streams = data.get("streams") or []
+    st0 = next((s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"), None)
+    if st0 is None:
+        return False, 1280, 720, 0.0
+    try:
+        w = int(st0.get("width", 1280))
+        h = int(st0.get("height", 720))
+    except (TypeError, ValueError):
+        w, h = 1280, 720
+    if Path(key[0]).suffix.lower() in VIDEO_EXTENSIONS:
+        fps = _parse_fps_str(st0.get("avg_frame_rate"))
+        if fps <= 0.0:
+            fps = _parse_fps_str(st0.get("r_frame_rate"))
+    else:
+        fps = 0.0
+    return True, w, h, fps
 
 
 def probe_duration(file_path: str) -> float:
-    key = _file_cache_key(file_path)
     try:
-        if key is not None:
-            return _probe_duration_cached(*key)
-        return _probe_duration_cached(file_path, 0, 0)
+        data = _probe_media_cached(file_path)
+        return float(data["format"]["duration"])
     except Exception as e:
         raise RuntimeError(f"ffprobe failed on {file_path}: {e}")
 
 
 def probe_resolution(file_path: str) -> tuple[int, int]:
-    key = _file_cache_key(file_path)
-    if key is None:
-        return 1280, 720
-    has_v, w, h = _probe_video_stream_cached(*key)
+    has_v, w, h, _fps = _extract_video_stream_info(file_path)
     return (w, h) if has_v else (1280, 720)
 
 
 def has_video_stream(file_path: str) -> bool:
-    key = _file_cache_key(file_path)
-    if key is None:
-        return False
-    has_v, _w, _h = _probe_video_stream_cached(*key)
+    has_v, _w, _h, _fps = _extract_video_stream_info(file_path)
     return has_v
+
+
+def probe_fps(file_path: str) -> float:
+    has_v, _w, _h, fps = _extract_video_stream_info(file_path)
+    return fps if has_v else 0.0
 
 
 def list_video_files(folder: str) -> list[str]:
@@ -441,6 +517,37 @@ def color_to_ass(hex_color: str, opacity: float = 1.0) -> str:
     a = int((1.0 - opacity) * 255)
     return f"&H{a:02X}{b}{g}{r}"
 
+_QFONT_METRICS_LOCK = threading.Lock()
+
+
+class _FallbackFontMetrics:
+    """Proportional character-width fallback when no QGuiApplication is active."""
+
+    def __init__(self, pixel_size: int, bold: bool = False):
+        self._px = max(6, int(pixel_size))
+        self._bold_mult = 1.06 if bold else 1.0
+
+    def horizontalAdvance(self, text: str) -> int:
+        if not text:
+            return 0
+        width = 0.0
+        for ch in text:
+            if ch == " ":
+                width += 0.30
+            elif ch in "ilI1.,;:'|!":
+                width += 0.32
+            elif ch in "mwMW@":
+                width += 0.85
+            elif ord(ch) > 0x2E7F:
+                width += 1.0
+            else:
+                width += 0.56
+        return int(round(width * self._px * self._bold_mult))
+
+    def height(self) -> int:
+        return int(round(self._px * 1.25))
+
+
 def convert_srt_to_ass(
     srt_path: str,
     ass_path: str,
@@ -451,8 +558,7 @@ def convert_srt_to_ass(
 ):
     import math
     from core.srt_service import SrtService
-    from PyQt6.QtGui import QFont, QFontMetrics
-    
+
     entries = SrtService.parse(srt_path)
     if entries and getattr(style, "one_word_enabled", False):
         from core.word_aligner import align_entries_to_words
@@ -471,11 +577,9 @@ def convert_srt_to_ass(
 
     canvas_w, canvas_h = compute_subtitle_ref_res(video_w, video_h)
 
-    font = QFont(style.font_name)
-    font.setPixelSize(max(6, int(style.font_size)))
-    font.setBold(bool(getattr(style, "font_bold", False)))
-    font.setItalic(bool(getattr(style, "font_italic", False)))
-    fm = QFontMetrics(font)
+    px_size = max(6, int(style.font_size))
+    is_bold = bool(getattr(style, "font_bold", False))
+    is_italic = bool(getattr(style, "font_italic", False))
 
     margin_l = style.margin_l
     margin_r = style.margin_r
@@ -508,8 +612,6 @@ def convert_srt_to_ass(
         shadow_val = int(style.shadow_distance)
         shadow_color_ass = color_to_ass(style.shadow_color, style.shadow_opacity)
 
-    is_bold = bool(getattr(style, "font_bold", False))
-    is_italic = bool(getattr(style, "font_italic", False))
     bold_flag = -1 if is_bold else 0
     italic_flag = -1 if is_italic else 0
     ass_font_size = _format_ass_font_size(style.font_size, style.font_name, bold=is_bold, italic=is_italic)
@@ -545,121 +647,146 @@ def convert_srt_to_ass(
 
     active_intervals = []
 
-    for entry in entries:
-        start_ms = entry.start_ms()
-        end_ms = entry.end_ms()
-        start_ass = srt_time_to_ass(entry.start_time)
-        end_ass = srt_time_to_ass(entry.end_time)
-        raw_text = entry.text
-        
-        wrapped_lines = []
-        raw_lines = raw_text.split("\n")
-        for line in raw_lines:
-            words = line.split(" ")
-            curr = []
-            for w in words:
-                test = " ".join(curr + [w])
-                if fm.horizontalAdvance(test) > max_allowed_w and curr:
-                    wrapped_lines.append(" ".join(curr))
-                    curr = [w]
+    use_qt_metrics = False
+    try:
+        from PyQt6.QtGui import QFont, QFontMetrics, QGuiApplication
+        app_inst = QGuiApplication.instance()
+        use_qt_metrics = isinstance(app_inst, QGuiApplication)
+    except Exception:
+        use_qt_metrics = False
+
+    lock_ctx = _QFONT_METRICS_LOCK if use_qt_metrics else contextlib.nullcontext()
+    with lock_ctx:
+        font = None
+        fm = None
+        try:
+            if use_qt_metrics:
+                font = QFont(style.font_name)
+                font.setPixelSize(px_size)
+                font.setBold(is_bold)
+                font.setItalic(is_italic)
+                fm = QFontMetrics(font)
+            else:
+                fm = _FallbackFontMetrics(px_size, bold=is_bold)
+
+            for entry in entries:
+                start_ms = entry.start_ms()
+                end_ms = entry.end_ms()
+                start_ass = srt_time_to_ass(entry.start_time)
+                end_ass = srt_time_to_ass(entry.end_time)
+                raw_text = entry.text
+
+                wrapped_lines = []
+                raw_lines = raw_text.split("\n")
+                for line in raw_lines:
+                    words = line.split(" ")
+                    curr = []
+                    for w in words:
+                        test = " ".join(curr + [w])
+                        if fm.horizontalAdvance(test) > max_allowed_w and curr:
+                            wrapped_lines.append(" ".join(curr))
+                            curr = [w]
+                        else:
+                            curr.append(w)
+                    if curr:
+                        wrapped_lines.append(" ".join(curr))
+
+                if not wrapped_lines:
+                    continue
+
+                max_lw = max(fm.horizontalAdvance(ln) for ln in wrapped_lines)
+                line_h = fm.height()
+                spacing = int(line_h * 0.15)
+                n = len(wrapped_lines)
+                txt_h = n * line_h + (n - 1) * spacing
+                txt_w = max_lw
+
+                box_w = txt_w + 2 * bg_pad_x
+                box_h = txt_h + 2 * bg_pad_y
+
+                # Determine lane assignment to prevent overlap
+                occupied_lanes = set()
+                for act in active_intervals:
+                    if act["start"] < end_ms and start_ms < act["end"]:
+                        occupied_lanes.add(act["lane"])
+
+                lane = 0
+                while lane in occupied_lanes:
+                    lane += 1
+
+                # Calculate shift_y based on occupied lanes below
+                shift_y = 0
+                for k in range(lane):
+                    overlapping_active = None
+                    for act in active_intervals:
+                        if act["lane"] == k and act["start"] < end_ms and start_ms < act["end"]:
+                            overlapping_active = act
+                            break
+                    if overlapping_active:
+                        shift_y += overlapping_active["box_h"] + 10
+                    else:
+                        shift_y += int(line_h * 1.5)
+
+                if h_a == 0.0:
+                    bx = margin_l
+                elif h_a == 0.5:
+                    bx = int((canvas_w - box_w) / 2)
                 else:
-                    curr.append(w)
-            if curr:
-                wrapped_lines.append(" ".join(curr))
-                
-        if not wrapped_lines:
-            continue
-            
-        max_lw = max(fm.horizontalAdvance(ln) for ln in wrapped_lines)
-        line_h = fm.height()
-        spacing = int(line_h * 0.15)
-        n = len(wrapped_lines)
-        txt_h = n * line_h + (n - 1) * spacing
-        txt_w = max_lw
+                    bx = canvas_w - margin_r - box_w
 
-        box_w = txt_w + 2 * bg_pad_x
-        box_h = txt_h + 2 * bg_pad_y
+                if v_a == 0.0:
+                    by = margin_v + shift_y
+                elif v_a == 0.5:
+                    by = int((canvas_h - box_h) / 2) - shift_y
+                else:
+                    by = canvas_h - margin_v - box_h - shift_y
 
-        # Determine lane assignment to prevent overlap
-        occupied_lanes = set()
-        for act in active_intervals:
-            if act["start"] < end_ms and start_ms < act["end"]:
-                occupied_lanes.add(act["lane"])
-                
-        lane = 0
-        while lane in occupied_lanes:
-            lane += 1
-            
-        # Calculate shift_y based on occupied lanes below
-        shift_y = 0
-        for k in range(lane):
-            overlapping_active = None
-            for act in active_intervals:
-                if act["lane"] == k and act["start"] < end_ms and start_ms < act["end"]:
-                    overlapping_active = act
-                    break
-            if overlapping_active:
-                shift_y += overlapping_active["box_h"] + 10
-            else:
-                shift_y += int(line_h * 1.5)
+                active_intervals.append({
+                    "start": start_ms,
+                    "end": end_ms,
+                    "lane": lane,
+                    "box_h": box_h
+                })
 
-        if h_a == 0.0:
-            bx = margin_l
-        elif h_a == 0.5:
-            bx = int((canvas_w - box_w) / 2)
-        else:
-            bx = canvas_w - margin_r - box_w
+                # 1. Shadow Box
+                if style.shadow_enabled and style.bg_enabled and style.shadow_distance > 0:
+                    rad = math.radians(style.shadow_angle)
+                    dx = int(style.shadow_distance * math.cos(rad))
+                    dy = int(style.shadow_distance * math.sin(rad))
+                    path = draw_rounded_rect_path(box_w, box_h, bg_radius)
+                    # \blur applies libass's gaussian blur to this vector shape, matching
+                    # the soft/feathered shadow the Edit Sub preview already draws
+                    # (_draw_shadow in subtitle_preview_widget.py) — previously this shape
+                    # was always hard-edged and shadow_blur had no effect on the render.
+                    blur_tag = f"\\blur{style.shadow_blur:.2f}" if style.shadow_blur > 0 else ""
+                    lines_out.append(
+                        f"Dialogue: 0,{start_ass},{end_ass},SubShadow,,0,0,0,,{{\\pos({bx + dx},{by + dy}){blur_tag}\\p1}}{path}"
+                    )
 
-        if v_a == 0.0:
-            by = margin_v + shift_y
-        elif v_a == 0.5:
-            by = int((canvas_h - box_h) / 2) - shift_y
-        else:
-            by = canvas_h - margin_v - box_h - shift_y
+                # 2. Background Box
+                if style.bg_enabled:
+                    path = draw_rounded_rect_path(box_w, box_h, bg_radius)
+                    lines_out.append(
+                        f"Dialogue: 1,{start_ass},{end_ass},SubBG,,0,0,0,,{{\\pos({bx},{by})\\p1}}{path}"
+                    )
 
-        active_intervals.append({
-            "start": start_ms,
-            "end": end_ms,
-            "lane": lane,
-            "box_h": box_h
-        })
+                # 3. Text Lines
+                for i, line in enumerate(wrapped_lines):
+                    line_w = fm.horizontalAdvance(line)
+                    if h_a == 0.0:
+                        lx = bx + bg_pad_x
+                    elif h_a == 0.5:
+                        lx = bx + bg_pad_x + int((txt_w - line_w) / 2)
+                    else:
+                        lx = bx + bg_pad_x + (txt_w - line_w)
 
-        # 1. Shadow Box
-        if style.shadow_enabled and style.bg_enabled and style.shadow_distance > 0:
-            rad = math.radians(style.shadow_angle)
-            dx = int(style.shadow_distance * math.cos(rad))
-            dy = int(style.shadow_distance * math.sin(rad))
-            path = draw_rounded_rect_path(box_w, box_h, bg_radius)
-            # \blur applies libass's gaussian blur to this vector shape, matching
-            # the soft/feathered shadow the Edit Sub preview already draws
-            # (_draw_shadow in subtitle_preview_widget.py) — previously this shape
-            # was always hard-edged and shadow_blur had no effect on the render.
-            blur_tag = f"\\blur{style.shadow_blur:.2f}" if style.shadow_blur > 0 else ""
-            lines_out.append(
-                f"Dialogue: 0,{start_ass},{end_ass},SubShadow,,0,0,0,,{{\\pos({bx + dx},{by + dy}){blur_tag}\\p1}}{path}"
-            )
-
-        # 2. Background Box
-        if style.bg_enabled:
-            path = draw_rounded_rect_path(box_w, box_h, bg_radius)
-            lines_out.append(
-                f"Dialogue: 1,{start_ass},{end_ass},SubBG,,0,0,0,,{{\\pos({bx},{by})\\p1}}{path}"
-            )
-
-        # 3. Text Lines
-        for i, line in enumerate(wrapped_lines):
-            line_w = fm.horizontalAdvance(line)
-            if h_a == 0.0:
-                lx = bx + bg_pad_x
-            elif h_a == 0.5:
-                lx = bx + bg_pad_x + int((txt_w - line_w) / 2)
-            else:
-                lx = bx + bg_pad_x + (txt_w - line_w)
-                
-            ly = by + bg_pad_y + i * (line_h + spacing)
-            lines_out.append(
-                f"Dialogue: 2,{start_ass},{end_ass},Default,,0,0,0,,{{\\pos({lx},{ly})}}{line}"
-            )
+                    ly = by + bg_pad_y + i * (line_h + spacing)
+                    lines_out.append(
+                        f"Dialogue: 2,{start_ass},{end_ass},Default,,0,0,0,,{{\\pos({lx},{ly})}}{line}"
+                    )
+        finally:
+            fm = None
+            font = None
 
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines_out))
@@ -1233,8 +1360,9 @@ def build_ffmpeg_cmd(
     _dbg(f"  - is_edit_sub (has srt_folder): {bool(config.srt_folder)}")
     _dbg(f"{'='*60}")
 
-    # Resolve active layers (supporting up to 5 layers)
-    active_layers = []
+    # Resolve active layers locally as (layer, resolved_path) tuples so
+    # concurrent renders never mutate shared ImageLayerConfig instances.
+    active_layers: list[tuple[ImageLayerConfig, str]] = []
     if hasattr(config, "layers") and config.layers:
         for idx, layer in enumerate(config.layers):
             _dbg(f"\n[DEBUG] Layer {idx+1} config:")
@@ -1276,8 +1404,7 @@ def build_ffmpeg_cmd(
             _dbg(f"  -> has_video_stream(): {has_video}")
             
             if has_video:
-                layer._resolved_path = layer_resolved_path
-                active_layers.append(layer)
+                active_layers.append((layer, layer_resolved_path))
                 _dbg(f"  -> ACCEPTED: Layer added to active_layers")
             else:
                 _dbg(f"  -> SKIPPED: File has no video/image stream")
@@ -1299,8 +1426,7 @@ def build_ffmpeg_cmd(
             margin_l=20,
             margin_r=20
         )
-        fallback_layer._resolved_path = config.logo_path
-        active_layers.append(fallback_layer)
+        active_layers.append((fallback_layer, config.logo_path))
 
     cmd = [
         FFMPEG_PATH, "-y",
@@ -1349,8 +1475,8 @@ def build_ffmpeg_cmd(
         "-thread_queue_size", TQ,
         "-i", audio_path,
     ])
-    for layer in active_layers:
-        is_video = Path(layer._resolved_path).suffix.lower() in VIDEO_EXTENSIONS
+    for _layer, resolved_path in active_layers:
+        is_video = Path(resolved_path).suffix.lower() in VIDEO_EXTENSIONS
         if is_video:
             if hw_decode:
                 cmd.extend(["-hwaccel", "cuda"])
@@ -1358,13 +1484,13 @@ def build_ffmpeg_cmd(
                 "-threads", str(video_decoder_threads),
                 "-thread_queue_size", TQ,
                 "-stream_loop", "-1",
-                "-i", layer._resolved_path
+                "-i", resolved_path
             ])
         else:
             cmd.extend([
                 "-threads", "1",
                 "-thread_queue_size", TQ,
-                "-i", layer._resolved_path
+                "-i", resolved_path
             ])
 
     if config.use_gpu:
@@ -1383,9 +1509,16 @@ def build_ffmpeg_cmd(
     # Sử dụng filter graph CPU tối ưu (bỏ qua setpts / scale / pad khi không cần)
     bg_zoom = getattr(config, "bg_zoom", 100.0)
     zoom_factor = max(0.2, bg_zoom / 100.0)
+    fps_str = "".join(str(fps_val).split()) if fps_val not in (None, "") else ""
+    target_fps_num = _parse_target_fps(fps_str)
     vf_parts = []
     if abs(speed_factor - 1.0) >= 0.001:
         vf_parts.append(f"setpts={pts_expr}")
+
+    bg_src_fps = probe_fps(bg_video) if os.path.exists(bg_video) else 0.0
+    bg_eff_fps = bg_src_fps * speed_factor
+    if target_fps_num > 0 and fps_str and bg_eff_fps > target_fps_num * 1.05:
+        vf_parts.append(f"fps={fps_str}")
 
     bg_w_orig, bg_h_orig = probe_resolution(bg_video) if os.path.exists(bg_video) else (0, 0)
     target_w_int, target_h_int = int(w), int(h)
@@ -1417,15 +1550,22 @@ def build_ffmpeg_cmd(
 
     is_edit_sub = bool(config.srt_folder)
 
-    for idx, layer in enumerate(active_layers):
+    for idx, (layer, resolved_path) in enumerate(active_layers):
         input_index = 2 + idx
         layer_output = f"v_layer_{idx}"
         speed_val = getattr(layer, "speed", 100)
+        layer_speed_factor = (speed_val / 100.0) if (speed_val != 100 and speed_val > 0) else 1.0
         if speed_val != 100 and speed_val > 0:
-            speed_factor = speed_val / 100.0
-            pts_filter = f"setpts=(PTS-STARTPTS)/{speed_factor:.3f},"
+            pts_filter = f"setpts=(PTS-STARTPTS)/{layer_speed_factor:.3f},"
         else:
             pts_filter = "setpts=PTS-STARTPTS,"
+
+        layer_fps_filter = ""
+        if Path(resolved_path).suffix.lower() in VIDEO_EXTENSIONS:
+            layer_src_fps = probe_fps(resolved_path)
+            layer_eff_fps = layer_src_fps * layer_speed_factor
+            if target_fps_num > 0 and fps_str and layer_eff_fps > target_fps_num * 1.05:
+                layer_fps_filter = f"fps={fps_str},"
             
         chroma_filter = ""
         if getattr(layer, "chroma_key_enabled", False):
@@ -1457,7 +1597,7 @@ def build_ffmpeg_cmd(
             luma_filter = f"lumakey=threshold={lt:.3f}:tolerance={lo:.3f}:softness={ls:.3f},"
 
         # 1. Probe original resolution of the layer clip
-        lw_orig, lh_orig = probe_resolution(layer._resolved_path)
+        lw_orig, lh_orig = probe_resolution(resolved_path)
         
         # Virtual workspace the layer positions/sizes were authored in, kept in
         # lock-step with the on-screen preview so a layer renders where the user
@@ -1543,8 +1683,16 @@ def build_ffmpeg_cmd(
         else:
             opacity_filter = f"lut=a='val*{layer.opacity:.2f}',"
 
+        cropped_src_w = max(0, lw_orig - actual_crop_l - actual_crop_r) if lw_orig > 0 else 0
+        if needs_alpha and cropped_src_w > 0 and pixel_w <= cropped_src_w:
+            # Scale in source format before converting to rgba/yuva420p (also fuses
+            # 1:1 fullscreen pixel_w == cropped_src_w into a single swscale pass).
+            fmt_scale_filter = f"scale={pixel_w}:-2:flags=fast_bilinear,format={layer_fmt},"
+        else:
+            fmt_scale_filter = f"format={layer_fmt},scale={pixel_w}:-2:flags=fast_bilinear,"
+
         filter_parts.append(
-            f"[{input_index}:v]{crop_filter}{pts_filter}format={layer_fmt},scale={pixel_w}:-2:flags=fast_bilinear,"
+            f"[{input_index}:v]{crop_filter}{pts_filter}{layer_fps_filter}{fmt_scale_filter}"
             f"{chroma_filter}{luma_filter}{blur_filter}{grade_filter}{opacity_filter}setsar=1[{layer_output}]"
         )
 
@@ -1577,7 +1725,7 @@ def build_ffmpeg_cmd(
             overlay_pos = f"x={ml}+{crop_l_pixel}:y={mt}+{crop_t_pixel}"
             
         next_base = f"v_base_next_{idx}" if idx < len(active_layers) - 1 else "v_layers_out"
-        filter_parts.append(f"[{current_base}][{layer_output}]overlay={overlay_pos}:format=auto[{next_base}]")
+        filter_parts.append(f"[{current_base}][{layer_output}]overlay={overlay_pos}:format=yuv420[{next_base}]")
         current_base = next_base
 
     # Bước cuối cùng: Áp dụng phụ đề trên CPU sau khi đã gộp layers
@@ -1638,6 +1786,8 @@ def render_pair(
     progress_callback=None,
     log_callback=None,
     should_abort=None,
+    is_paused=None,
+    remaining_jobs: Optional[int] = None,
 ) -> str:
     # ============================================================
     # DEBUG LOG: render_pair() entry
@@ -1674,10 +1824,21 @@ def render_pair(
         if log_callback:
             log_callback(line)
 
+    def _wait_if_paused_pre_ffmpeg():
+        if not is_paused:
+            return
+        import time as _time
+        while is_paused():
+            if should_abort and should_abort():
+                raise InterruptedError("Render đã bị dừng")
+            _time.sleep(0.1)
+
+    _wait_if_paused_pre_ffmpeg()
     _progress(0, f"[{pair.index}] Đọc thông tin audio...")
     audio_duration = probe_duration(pair.audio_path)
     _log(f"Audio duration: {audio_duration:.2f}s")
 
+    _wait_if_paused_pre_ffmpeg()
     if not config.bg_folder and not config.bg_videos:
         bg_video = pair.audio_path
         bg_start = 0.0
@@ -1700,72 +1861,76 @@ def render_pair(
     output_filename = f"{audio_stem}.mp4"
     output_path = os.path.join(config.output_folder, output_filename)
 
-    temp_srt_path = ""
-    if pair.srt_path and os.path.exists(pair.srt_path):
-        _progress(10, f"[{pair.index}] Chuẩn bị tệp phụ đề tạm thời...")
-        project_root = Path(__file__).resolve().parent.parent
-        temp_dir = project_root / ".temp_srt"
-        temp_dir.mkdir(exist_ok=True)
-        
-        _use_rounded_ass = bool(
-            config.subtitle_style
-            and config.subtitle_style.bg_enabled
-            and config.subtitle_style.bg_corner_radius > 0
-        )
-        _use_one_word = bool(
-            config.subtitle_style
-            and getattr(config.subtitle_style, "one_word_enabled", False)
-        )
-        if _use_rounded_ass or _use_one_word:
-            if _use_one_word:
-                _progress(10, f"[{pair.index}] Đang đồng bộ phụ đề từng từ theo sóng âm...")
-            temp_srt_path = str(temp_dir / f"temp_{pair.index}.ass")
-            try:
+    safe_idx = re.sub(r"[^A-Za-z0-9_-]", "_", str(pair.index))
+    with tempfile.TemporaryDirectory(
+        prefix=f"encomie_sub_{os.getpid()}_{safe_idx}_",
+        ignore_cleanup_errors=True,
+    ) as _tmp_sub_dir:
+        temp_dir = Path(_tmp_sub_dir)
+        temp_srt_path = ""
+        _wait_if_paused_pre_ffmpeg()
+        if pair.srt_path and os.path.exists(pair.srt_path):
+            _progress(10, f"[{pair.index}] Chuẩn bị tệp phụ đề tạm thời...")
+            _use_rounded_ass = bool(
+                config.subtitle_style
+                and config.subtitle_style.bg_enabled
+                and config.subtitle_style.bg_corner_radius > 0
+            )
+            _use_one_word = bool(
+                config.subtitle_style
+                and getattr(config.subtitle_style, "one_word_enabled", False)
+            )
+            if _use_rounded_ass or _use_one_word:
+                if _use_one_word:
+                    _progress(10, f"[{pair.index}] Đang đồng bộ phụ đề từng từ theo sóng âm...")
+                temp_srt_path = str(temp_dir / f"temp_{safe_idx}.ass")
                 try:
-                    _rw, _rh = (int(x) for x in str(config.resolution).split("x", 1))
-                except Exception:
-                    _rw, _rh = SUB_REF_W, SUB_REF_H
-                if _use_rounded_ass:
-                    convert_srt_to_ass(
-                        pair.srt_path,
-                        temp_srt_path,
-                        config.subtitle_style,
-                        audio_path=pair.audio_path,
-                        video_w=_rw,
-                        video_h=_rh,
-                    )
-                else:
-                    convert_srt_to_ass_simple(
-                        pair.srt_path,
-                        temp_srt_path,
-                        config.subtitle_style,
-                        audio_path=pair.audio_path,
-                        video_w=_rw,
-                        video_h=_rh,
-                    )
-            except Exception as e:
-                _log(f"Warning: Failed to convert srt to ass: {e}")
-                import shutil
-                temp_srt_path = str(temp_dir / f"temp_{pair.index}.srt")
-                shutil.copy2(pair.srt_path, temp_srt_path)
+                    try:
+                        _rw, _rh = (int(x) for x in str(config.resolution).split("x", 1))
+                    except Exception:
+                        _rw, _rh = SUB_REF_W, SUB_REF_H
+                    if _use_rounded_ass:
+                        convert_srt_to_ass(
+                            pair.srt_path,
+                            temp_srt_path,
+                            config.subtitle_style,
+                            audio_path=pair.audio_path,
+                            video_w=_rw,
+                            video_h=_rh,
+                        )
+                    else:
+                        convert_srt_to_ass_simple(
+                            pair.srt_path,
+                            temp_srt_path,
+                            config.subtitle_style,
+                            audio_path=pair.audio_path,
+                            video_w=_rw,
+                            video_h=_rh,
+                        )
+                except Exception as e:
+                    _log(f"Warning: Failed to convert srt to ass: {e}")
+                    temp_srt_path = str(temp_dir / f"temp_{safe_idx}.srt")
+                    shutil.copy2(pair.srt_path, temp_srt_path)
+            else:
+                temp_srt_path = str(temp_dir / f"temp_{safe_idx}.srt")
+                try:
+                    shutil.copy2(pair.srt_path, temp_srt_path)
+                except Exception as e:
+                    _log(f"Warning: Failed to copy srt file: {e}")
+                    temp_srt_path = ""
         else:
-            import shutil
-            temp_srt_path = str(temp_dir / f"temp_{pair.index}.srt")
-            try:
-                shutil.copy2(pair.srt_path, temp_srt_path)
-            except Exception as e:
-                _log(f"Warning: Failed to copy srt file: {e}")
-                temp_srt_path = ""
-    else:
-        _progress(10, f"[{pair.index}] Bỏ qua phụ đề (không có srt)...")
+            _progress(10, f"[{pair.index}] Bỏ qua phụ đề (không có srt)...")
 
-    try:
+        _wait_if_paused_pre_ffmpeg()
         _progress(12, f"[{pair.index}] Bắt đầu render với FFmpeg...")
 
-        from core.render_coord import RenderSlot, cpu_plan, active_render_count
+        from core.render_coord import RenderSlot, cpu_plan
 
         with RenderSlot() as _slot:
-            plan = cpu_plan(getattr(config, "max_concurrent_renders", 2))
+            plan = cpu_plan(
+                getattr(config, "max_concurrent_renders", 2),
+                remaining_jobs=remaining_jobs,
+            )
             _log(
                 f"[sched] mode={plan['mode']} | {plan['renders']} render(s) machine-wide -> "
                 f"{plan['filter_threads']} filter / {plan['encoder_threads']} encoder / "
@@ -1791,8 +1956,10 @@ def render_pair(
             _dbg("FFmpeg command: " + " ".join(shlex.quote(c) for c in cmd))
 
             try:
-                _run_ffmpeg(cmd, audio_duration, _progress, _log, pair.index, should_abort,
-                            slot=_slot, planned_renders=plan["renders"])
+                _run_ffmpeg(
+                    cmd, audio_duration, _progress, _log, pair.index, should_abort,
+                    slot=_slot, planned_renders=plan["renders"], is_paused=is_paused,
+                )
             except RuntimeError as hw_err:
                 # If NVDEC hardware decode failed (e.g. unsupported pixel format/codec),
                 # transparently retry once with CPU decode while keeping GPU encoding.
@@ -1810,27 +1977,31 @@ def render_pair(
                         cpu=plan,
                         use_hwaccel_decode=False,
                     )
-                    _run_ffmpeg(cmd_cpu_dec, audio_duration, _progress, _log, pair.index, should_abort,
-                                slot=_slot, planned_renders=plan["renders"])
+                    _run_ffmpeg(
+                        cmd_cpu_dec, audio_duration, _progress, _log, pair.index, should_abort,
+                        slot=_slot, planned_renders=plan["renders"], is_paused=is_paused,
+                    )
                 else:
                     raise
-    finally:
-        try:
-            if os.path.exists(temp_srt_path):
-                os.unlink(temp_srt_path)
-            # Clear directory if empty
-            if temp_dir.exists() and not any(temp_dir.iterdir()):
-                temp_dir.rmdir()
-        except Exception:
-            pass
 
     _progress(100, f"[{pair.index}] Hoàn thành! → {output_filename}")
     return output_path
 
 
-def _run_ffmpeg(cmd: list[str], total_duration: float,
-                progress_cb, log_cb, label: str, should_abort=None, slot=None,
-                planned_renders: int = 1):
+_FFMPEG_STATS_TOKENS = ("frame=", "fps=", "bitrate=", "speed=")
+
+
+def _run_ffmpeg(
+    cmd: list[str],
+    total_duration: float,
+    progress_cb,
+    log_cb,
+    label: str,
+    should_abort=None,
+    slot=None,
+    planned_renders: int = 1,
+    is_paused=None,
+):
     import time as _time
     time_pattern = re.compile(r"time=(\d+):(\d+):(\d+\.\d+)")
 
@@ -1852,47 +2023,127 @@ def _run_ffmpeg(cmd: list[str], total_duration: float,
         creationflags=creationflags
     )
 
-    current_mode = ""
-    last_rebalance = _time.monotonic()
+    suspended = False
+    reader_thread: Optional[threading.Thread] = None
     if sys.platform == "win32":
-        from core.render_coord import apply_render_profile, active_render_count, resolve_render_mode
-        try:
+        from core.render_coord import (
+            apply_render_profile,
+            active_render_count,
+            resolve_render_mode,
+            suspend_process,
+            resume_process,
+        )
+    else:
+        suspend_process = None
+        resume_process = None
+
+    try:
+        current_mode = ""
+        last_rebalance = _time.monotonic()
+        if sys.platform == "win32":
             initial_renders = max(planned_renders, active_render_count(), 1)
             current_mode = apply_render_profile(int(process._handle), initial_renders)
-        except Exception:
-            process.terminate()
-            process.wait(timeout=5)
-            raise
 
-    for line in process.stdout:
-        if slot is not None:
-            slot.touch()
-        if sys.platform == "win32":
-            now_t = _time.monotonic()
-            if now_t - last_rebalance >= 3.0:
-                last_rebalance = now_t
-                live_renders = max(active_render_count(), 1)
-                target_mode = resolve_render_mode(live_renders)
-                if target_mode != current_mode:
+        line_queue: queue.Queue[Optional[str]] = queue.Queue()
+
+        def _read_stdout():
+            try:
+                if process.stdout is not None:
+                    for raw_line in iter(process.stdout.readline, ""):
+                        line_queue.put(raw_line)
+            except Exception:
+                pass
+            finally:
+                line_queue.put(None)
+
+        reader_thread = threading.Thread(
+            target=_read_stdout,
+            name=f"FFmpegStdout-{label}",
+            daemon=True,
+        )
+        reader_thread.start()
+
+        while True:
+            if slot is not None:
+                slot.touch()
+
+            if should_abort and should_abort():
+                raise InterruptedError("Render đã bị dừng")
+
+            if is_paused and is_paused():
+                if sys.platform == "win32" and not suspended and suspend_process is not None:
+                    suspended = suspend_process(int(process._handle))
+                while is_paused() and not (should_abort and should_abort()):
+                    if slot is not None:
+                        slot.touch()
+                    _time.sleep(0.1)
+                if suspended and resume_process is not None:
+                    resume_process(int(process._handle))
+                    suspended = False
+                if should_abort and should_abort():
+                    raise InterruptedError("Render đã bị dừng")
+
+            if sys.platform == "win32":
+                now_t = _time.monotonic()
+                if now_t - last_rebalance >= 3.0:
+                    last_rebalance = now_t
+                    live_renders = max(active_render_count(), 1)
+                    target_mode = resolve_render_mode(live_renders)
+                    if target_mode != current_mode:
+                        try:
+                            current_mode = apply_render_profile(int(process._handle), live_renders)
+                            log_cb(f"[sched] Tự động chuyển chế độ {current_mode} ({live_renders} luồng toàn máy)")
+                        except Exception:
+                            pass
+
+            try:
+                raw = line_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+
+            if raw is None:
+                break
+
+            if should_abort and should_abort():
+                raise InterruptedError("Render đã bị dừng")
+
+            line = raw.rstrip()
+            if line and not any(tok in line for tok in _FFMPEG_STATS_TOKENS):
+                log_cb(line)
+            m = time_pattern.search(line)
+            if m and total_duration > 0:
+                h, mn, s = int(m.group(1)), int(m.group(2)), float(m.group(3))
+                elapsed = h * 3600 + mn * 60 + s
+                pct = min(10 + (elapsed / total_duration) * 88, 98)
+                progress_cb(pct, f"[{label}] Đang render... {elapsed:.0f}/{total_duration:.0f}s")
+
+        process.wait()
+        if process.returncode != 0:
+            raise RuntimeError(f"FFmpeg thất bại với mã lỗi {process.returncode}")
+    finally:
+        if suspended and sys.platform == "win32" and resume_process is not None:
+            try:
+                resume_process(int(process._handle))
+            except Exception:
+                pass
+            suspended = False
+        if process.poll() is None:
+            try:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
                     try:
-                        current_mode = apply_render_profile(int(process._handle), live_renders)
-                        log_cb(f"[sched] Tự động chuyển chế độ {current_mode} ({live_renders} luồng toàn máy)")
-                    except Exception:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
                         pass
-        if should_abort and should_abort():
-            process.terminate()
-            process.wait(timeout=5)
-            raise InterruptedError("Render đã bị dừng")
-        line = line.rstrip()
-        if line:
-            log_cb(line)
-        m = time_pattern.search(line)
-        if m and total_duration > 0:
-            h, mn, s = int(m.group(1)), int(m.group(2)), float(m.group(3))
-            elapsed = h * 3600 + mn * 60 + s
-            pct = min(10 + (elapsed / total_duration) * 88, 98)
-            progress_cb(pct, f"[{label}] Đang render... {elapsed:.0f}/{total_duration:.0f}s")
-
-    process.wait()
-    if process.returncode != 0:
-        raise RuntimeError(f"FFmpeg thất bại với mã lỗi {process.returncode}")
+            except Exception:
+                pass
+        if reader_thread is not None:
+            reader_thread.join(timeout=1.0)
+        if process.stdout is not None and (reader_thread is None or not reader_thread.is_alive()):
+            try:
+                process.stdout.close()
+            except Exception:
+                pass

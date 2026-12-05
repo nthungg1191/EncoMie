@@ -345,6 +345,52 @@ def apply_background_io_priority(process_handle, io_priority: int = IO_PRIORITY_
         return False
 
 
+def suspend_process(process_handle) -> bool:
+    """Suspend all threads of a Windows child process (ffmpeg.exe) via
+    ntdll.NtSuspendProcess. Best-effort: returns False silently on other
+    platforms or if the OS denies the call.
+    """
+    if sys.platform != "win32" or not process_handle:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        ntdll = ctypes.WinDLL("ntdll")
+        nt_suspend = getattr(ntdll, "NtSuspendProcess", None)
+        if nt_suspend is None:
+            return False
+        nt_suspend.argtypes = [wintypes.HANDLE]
+        nt_suspend.restype = ctypes.c_long
+        status = nt_suspend(wintypes.HANDLE(process_handle))
+        return status == 0
+    except Exception:
+        return False
+
+
+def resume_process(process_handle) -> bool:
+    """Resume all threads of a Windows child process (ffmpeg.exe) via
+    ntdll.NtResumeProcess. Best-effort: returns False silently on other
+    platforms or if the OS denies the call.
+    """
+    if sys.platform != "win32" or not process_handle:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        ntdll = ctypes.WinDLL("ntdll")
+        nt_resume = getattr(ntdll, "NtResumeProcess", None)
+        if nt_resume is None:
+            return False
+        nt_resume.argtypes = [wintypes.HANDLE]
+        nt_resume.restype = ctypes.c_long
+        status = nt_resume(wintypes.HANDLE(process_handle))
+        return status == 0
+    except Exception:
+        return False
+
+
 def apply_render_profile(process_handle, total_renders: int) -> str:
     """Apply or live-rebalance CPU Affinity, CPU Priority, and Disk I/O Priority
     on a running ffmpeg.exe process according to machine-wide active render count.
@@ -392,13 +438,16 @@ class RenderSlot:
             pass
 
 
-def cpu_plan(max_concurrent_this_instance: int) -> dict:
+def cpu_plan(max_concurrent_this_instance: int, remaining_jobs: int | None = None) -> dict:
     """
     Dynamic per-render thread budget and profile across all EncoMie instances.
     Call this AFTER entering a RenderSlot so the count includes this render.
     """
     logical = os.cpu_count() or 4
-    renders = max(active_render_count(), 1, int(max_concurrent_this_instance or 1))
+    planned = max(1, int(max_concurrent_this_instance or 1))
+    if remaining_jobs is not None and int(remaining_jobs) >= 1:
+        planned = min(planned, int(remaining_jobs))
+    renders = max(active_render_count(), 1, planned)
     mode = resolve_render_mode(renders)
 
     budget = allowed_cpu_count(logical, mode=mode)

@@ -6,18 +6,29 @@ to/from JSON files alongside the project.
 """
 
 import json
+import logging
+import sys
 from pathlib import Path
 from typing import Optional
 
+from core.app_paths import (
+    atomic_write_json,
+    file_lock,
+    get_resource_path,
+    is_frozen_build,
+    resolve_writable_data_file,
+)
 from core.subtitle_model import SubtitleStylePreset
 
-import sys
+logger = logging.getLogger(__name__)
 
-if getattr(sys, 'frozen', False):
-    PRESETS_DIR = Path(sys.executable).parent / "presets"
-else:
-    PRESETS_DIR = Path(__file__).parent.parent / "presets"
-PRESETS_FILE = PRESETS_DIR / "subtitle_presets.json"
+_LEGACY_ROOT = (
+    Path(sys.executable).parent
+    if is_frozen_build()
+    else Path(__file__).resolve().parent.parent
+)
+PRESETS_FILE = resolve_writable_data_file("presets/subtitle_presets.json", legacy_dir=_LEGACY_ROOT)
+PRESETS_DIR = PRESETS_FILE.parent
 
 DEFAULT_PRESETS = [
     SubtitleStylePreset(
@@ -111,7 +122,7 @@ class StylePresetService:
 
     @staticmethod
     def ensure_presets_dir():
-        PRESETS_DIR.mkdir(exist_ok=True)
+        PRESETS_FILE.parent.mkdir(parents=True, exist_ok=True)
 
     # -------------------------------------------------------------------------
     # Load / save
@@ -121,48 +132,102 @@ class StylePresetService:
     def load_all(cls) -> list[SubtitleStylePreset]:
         cls.ensure_presets_dir()
         if not PRESETS_FILE.exists():
-            # If frozen, copy the bundled presets from sys._MEIPASS if available
-            bundled_presets = Path(__file__).parent.parent / "presets" / "subtitle_presets.json"
-            if getattr(sys, 'frozen', False) and bundled_presets.exists():
+            # Seed from bundled presets if available (e.g. PyInstaller _MEIPASS or install dir)
+            bundled_presets = get_resource_path("presets/subtitle_presets.json")
+            if bundled_presets.is_file():
                 try:
-                    import shutil
-                    shutil.copy2(bundled_presets, PRESETS_FILE)
-                    # Load from the copied file
-                    with open(PRESETS_FILE, "r", encoding="utf-8") as f:
+                    with open(bundled_presets, "r", encoding="utf-8") as f:
                         data = json.load(f)
-                    return [SubtitleStylePreset.from_dict(p) for p in data]
-                except Exception:
-                    pass
+                    if isinstance(data, list):
+                        presets = [SubtitleStylePreset.from_dict(p) for p in data]
+                        if bundled_presets.resolve() != PRESETS_FILE.resolve():
+                            atomic_write_json(PRESETS_FILE, data, indent=2)
+                        return presets
+                    logger.warning(
+                        "[StylePresetService] Bundled presets %s is not a JSON list; using defaults.",
+                        bundled_presets,
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "[StylePresetService] Failed to load bundled seed presets %s (%s); using defaults.",
+                        bundled_presets,
+                        e,
+                    )
             cls._write_default_presets()
             return list(DEFAULT_PRESETS)
 
         try:
             with open(PRESETS_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, list):
+                logger.warning(
+                    "[StylePresetService] Presets file %s is not a JSON list; using defaults.",
+                    PRESETS_FILE,
+                )
+                return list(DEFAULT_PRESETS)
             presets = [SubtitleStylePreset.from_dict(p) for p in data]
             return presets
-        except Exception:
+        except Exception as e:
+            logger.warning(
+                "[StylePresetService] Failed to load presets %s (%s); using defaults.",
+                PRESETS_FILE,
+                e,
+            )
             return list(DEFAULT_PRESETS)
 
     @classmethod
-    def save_all(cls, presets: list[SubtitleStylePreset]):
+    def _presets_lock_path(cls) -> Path:
+        return PRESETS_FILE.with_suffix(".lock")
+
+    @classmethod
+    def _load_all_unlocked(cls) -> list[SubtitleStylePreset]:
+        cls.ensure_presets_dir()
+        if not PRESETS_FILE.exists():
+            cls._write_default_presets()
+            return list(DEFAULT_PRESETS)
+        try:
+            with open(PRESETS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, list):
+                logger.warning(
+                    "[StylePresetService] Presets file %s does not contain a JSON list; using defaults.",
+                    PRESETS_FILE,
+                )
+                return list(DEFAULT_PRESETS)
+            return [SubtitleStylePreset.from_dict(p) for p in data]
+        except Exception as e:
+            logger.warning(
+                "[StylePresetService] Failed to load presets %s (%s); using defaults.",
+                PRESETS_FILE,
+                e,
+            )
+            return list(DEFAULT_PRESETS)
+
+    @classmethod
+    def _save_all_unlocked(cls, presets: list[SubtitleStylePreset]):
         cls.ensure_presets_dir()
         data = [p.to_dict() for p in presets]
-        with open(PRESETS_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        atomic_write_json(PRESETS_FILE, data, indent=2)
+
+    @classmethod
+    def save_all(cls, presets: list[SubtitleStylePreset]):
+        with file_lock(cls._presets_lock_path(), timeout_s=3.0):
+            cls._save_all_unlocked(presets)
 
     @classmethod
     def add_preset(cls, preset: SubtitleStylePreset) -> list[SubtitleStylePreset]:
-        presets = cls.load_all()
-        presets.append(preset)
-        cls.save_all(presets)
-        return presets
+        with file_lock(cls._presets_lock_path(), timeout_s=3.0):
+            presets = cls._load_all_unlocked()
+            presets.append(preset)
+            cls._save_all_unlocked(presets)
+            return presets
 
     @classmethod
     def delete_preset(cls, name: str) -> list[SubtitleStylePreset]:
-        presets = [p for p in cls.load_all() if p.name != name]
-        cls.save_all(presets)
-        return presets
+        with file_lock(cls._presets_lock_path(), timeout_s=3.0):
+            presets = [p for p in cls._load_all_unlocked() if p.name != name]
+            cls._save_all_unlocked(presets)
+            return presets
 
     @classmethod
     def find_preset(cls, name: str) -> Optional[SubtitleStylePreset]:
@@ -177,8 +242,7 @@ class StylePresetService:
 
     @staticmethod
     def export_preset(preset: SubtitleStylePreset, path: str):
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(preset.to_dict(), f, ensure_ascii=False, indent=2)
+        atomic_write_json(Path(path), preset.to_dict(), indent=2)
 
     @staticmethod
     def import_preset(path: str) -> SubtitleStylePreset:
@@ -194,5 +258,4 @@ class StylePresetService:
     def _write_default_presets(cls):
         cls.ensure_presets_dir()
         data = [p.to_dict() for p in DEFAULT_PRESETS]
-        with open(PRESETS_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        atomic_write_json(PRESETS_FILE, data, indent=2)

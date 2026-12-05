@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import array
 from collections import OrderedDict
+import logging
 import math
 import os
 import re
@@ -23,6 +24,8 @@ from typing import Callable, Optional
 
 from core.app_paths import get_ffmpeg_path
 from core.subtitle_model import SubtitleEntry, ms_to_srt
+
+_log = logging.getLogger("encomie.word_aligner")
 
 _VOWEL_GROUP_RE = re.compile(
     r"[aeiouyAEIOUYàáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹý]+"
@@ -142,7 +145,21 @@ def extract_speech_envelope(
         "-f", "s16le",
         "-",
     ])
-    proc = subprocess.run(cmd, capture_output=True, creationflags=_subprocess_flags())
+    timeout_s = 30 if (max_duration_s is not None and max_duration_s <= 65) else 60
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            creationflags=_subprocess_flags(),
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        _log.warning(
+            "FFmpeg speech envelope extraction timed out after %ss for %s",
+            timeout_s,
+            audio_path,
+        )
+        return [], []
     if proc.returncode != 0 or not proc.stdout:
         return [], []
 
@@ -189,7 +206,19 @@ def extract_preview_audio_wav(audio_path: str, out_wav_path: str, duration_s: fl
         "-c:a", "pcm_s16le",
         out_wav_path,
     ]
-    proc = subprocess.run(cmd, capture_output=True, creationflags=_subprocess_flags())
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            creationflags=_subprocess_flags(),
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        _log.warning(
+            "FFmpeg preview WAV extraction timed out after 30s for %s",
+            audio_path,
+        )
+        return False
     return proc.returncode == 0 and os.path.exists(out_wav_path) and os.path.getsize(out_wav_path) > 44
 
 
@@ -375,7 +404,12 @@ def align_entries_to_words(
                 frame_ms=frame_ms,
                 cancel_check=cancel_check,
             )
-        except Exception:
+        except Exception as exc:
+            _log.warning(
+                "Speech envelope extraction failed for %s; falling back to syllable timing: %s",
+                audio_path,
+                exc,
+            )
             rms, db = [], []
 
     use_waveform = bool(rms and db)

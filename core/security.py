@@ -52,9 +52,11 @@ _LICENSE_PUBLIC_KEY_B64 = "UPtPFh7vrp+pKatFCw4ktlA4YEZyOayMwjqdD/6Ydb8="
 
 
 def _request_hmac_secret() -> str:
-    env = os.environ.get("ENCOMIE_REQUEST_SECRET")
-    if env:
-        return env
+    from core.app_paths import is_frozen_build
+    if not is_frozen_build():
+        env = os.environ.get("ENCOMIE_REQUEST_SECRET")
+        if env:
+            return env
     return "".join(chr(b ^ _REQUEST_SECRET_XOR_KEY) for b in _OBSCURED_REQUEST_SECRET)
 
 
@@ -91,14 +93,71 @@ def is_debugger_present() -> bool:
     return False
 
 
+def _scan_processes_win32_toolhelp() -> Optional[str]:
+    """Enumerate running process names via Win32 Toolhelp32 API (~1ms, zero subprocess)."""
+    from ctypes import wintypes
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    MAX_PATH = 260
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", ctypes.c_wchar * MAX_PATH),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snapshot or snapshot == INVALID_HANDLE_VALUE:
+        raise OSError(f"CreateToolhelp32Snapshot failed (err={ctypes.get_last_error()})")
+
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            return None
+        while True:
+            p_name = entry.szExeFile.strip().lower()
+            if p_name in BLACK_LISTED_PROCESSES:
+                return p_name
+            if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                break
+        return None
+    finally:
+        kernel32.CloseHandle(snapshot)
+
+
 def scan_suspicious_processes() -> Optional[str]:
     """Scan running processes for known cracking / proxy / debugging tools."""
     if not sys.platform.startswith("win"):
         return None
     try:
+        return _scan_processes_win32_toolhelp()
+    except Exception:
+        pass
+    try:
         output = subprocess.check_output(
-            "tasklist /NH /FO CSV",
-            shell=True,
+            ["tasklist", "/NH", "/FO", "CSV"],
+            shell=False,
+            timeout=5,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             text=True,
             errors="ignore",
@@ -201,9 +260,13 @@ def verify_license_token(token: str) -> Optional[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 def compute_cache_hmac(key: str, machine_id: str, saved_at: str, data_str: str = "",
-                       secret: str = REQUEST_HMAC_SECRET) -> str:
+                       secret: str = REQUEST_HMAC_SECRET,
+                       max_seen_ms: Optional[int] = None) -> str:
     """HMAC over the local license cache to detect casual hand-editing."""
-    payload = f"{key}|{machine_id}|{saved_at}|{data_str}"
+    if max_seen_ms is None:
+        payload = f"{key}|{machine_id}|{saved_at}|{data_str}"
+    else:
+        payload = f"{key}|{machine_id}|{saved_at}|{data_str}|{int(max_seen_ms)}"
     return compute_hmac_signature(payload, secret or REQUEST_HMAC_SECRET)
 
 

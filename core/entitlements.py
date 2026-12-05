@@ -43,10 +43,26 @@ class Entitlements:
         one_word = bool(
             feats["one_word_caption"] if "one_word_caption" in feats else color_grade
         )
+        raw_max_videos = merged.get("max_videos")
+        if raw_max_videos is None:
+            max_videos = 50
+        else:
+            try:
+                max_videos = int(raw_max_videos)
+            except (TypeError, ValueError):
+                max_videos = 50
+        raw_max_layers = merged.get("max_layers")
+        if raw_max_layers is None:
+            max_layers = 2
+        else:
+            try:
+                max_layers = int(raw_max_layers)
+            except (TypeError, ValueError):
+                max_layers = 2
         return cls(
             gpu=bool(merged.get("gpu", False)),
-            max_videos=int(merged.get("max_videos", 50)),
-            max_layers=int(merged.get("max_layers", 2)),
+            max_videos=max_videos,
+            max_layers=max_layers,
             color_grade=color_grade,
             one_word_caption=one_word,
         )
@@ -90,5 +106,7 @@ def apply_to_render_config(config, info) -> Entitlements:
                 enabled_seen += 1
                 if enabled_seen > ent.max_layers:
                     layer.enabled = False
+    if ent.max_layers == 0:
+        config.logo_path = None
 
     return ent

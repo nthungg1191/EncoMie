@@ -5,6 +5,8 @@ Khắc phục triệt để lỗi reset Machine ID khi Windows 11 cập nhật h
 Hỗ trợ tương thích ngược 100% với các máy Windows 10 đã kích hoạt trước đó.
 """
 
+import functools
+import os
 import sys
 import ctypes
 from ctypes import wintypes
@@ -17,6 +19,7 @@ import uuid
 from typing import Optional, Dict
 
 
+@functools.lru_cache(maxsize=1)
 def get_smbios_uuid() -> Optional[str]:
     """
     Đọc UUID của bo mạch chủ trực tiếp từ SMBIOS Firmware Table qua Win32 API.
@@ -46,6 +49,8 @@ def get_smbios_uuid() -> Optional[str]:
             while offset < len(raw) - 4:
                 header_type = raw[offset]
                 header_len = raw[offset + 1]
+                if header_len < 4:
+                    break
                 if header_type == 1 and header_len >= 0x18:
                     uuid_bytes = raw[offset + 8 : offset + 24]
                     # Bỏ qua UUID không hợp lệ (tất cả 0 hoặc tất cả FF)
@@ -139,8 +144,9 @@ def get_system_volume_serial() -> str:
 
     try:
         vol_serial = ctypes.c_ulong()
+        sys_drive = (os.environ.get("SystemDrive") or "C:") + "\\"
         ret = ctypes.windll.kernel32.GetVolumeInformationW(
-            "C:\\", None, 0, ctypes.byref(vol_serial), None, None, None, 0
+            sys_drive, None, 0, ctypes.byref(vol_serial), None, None, None, 0
         )
         if ret != 0:
             return f"{vol_serial.value:08X}"
@@ -149,6 +155,7 @@ def get_system_volume_serial() -> str:
     return "default_vol_serial"
 
 
+@functools.lru_cache(maxsize=1)
 def get_stable_machine_id() -> str:
     """
     Tạo 32-ký tự Machine ID bền vững (HWID v2):
@@ -173,6 +180,7 @@ def get_stable_machine_id() -> str:
     return hashlib.sha256(raw_str.encode("utf-8")).hexdigest()[:32]
 
 
+@functools.lru_cache(maxsize=1)
 def get_legacy_machine_id() -> str:
     """
     Thuật toán Machine ID cũ (HWID v1) để tương thích ngược cho các máy Win 10 cũ đã kích hoạt.

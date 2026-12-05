@@ -3,51 +3,78 @@ Qt Worker thread for running render jobs without blocking the UI.
 Supports concurrent rendering of multiple video pairs.
 """
 
+import copy
+import logging
+import threading
 import time
+from typing import Callable, Optional
 
-from PyQt6.QtCore import QThread, pyqtSignal, QMutex, QMutexLocker, QWaitCondition
+from PyQt6.QtCore import QThread, pyqtSignal
 from core.video_processor import FilePair, RenderConfig, render_pair, build_pairs
 
+logger = logging.getLogger(__name__)
 
-class SingleRenderJob(QThread):
-    # Signals specific to this individual job
-    progress = pyqtSignal(str, float, str)  # index, percent, message
-    log_line = pyqtSignal(str)              # raw ffmpeg log line
-    done = pyqtSignal(str, str)             # index, output_path
-    error = pyqtSignal(str, str)            # index, error_message
 
-    def __init__(self, pair: FilePair, config: RenderConfig, batch_index: int, total: int, pause_checker, parent=None):
-        super().__init__(parent)
+class SingleRenderJob(threading.Thread):
+    """Plain worker thread executing a single render_pair() job."""
+
+    def __init__(
+        self,
+        pair: FilePair,
+        config: RenderConfig,
+        batch_index: int,
+        total: int,
+        remaining_jobs: int,
+        on_progress: Callable[[str, float, str], None],
+        on_log: Callable[[str], None],
+        on_finished: Callable[[str, str, str, "SingleRenderJob"], None],
+        is_paused: Callable[[], bool],
+        reserved_quota: bool = False,
+        reserved_quota_key: str = "",
+    ):
+        super().__init__(name=f"RenderJob-{pair.index}", daemon=False)
         self.pair = pair
         self.config = config
         self.batch_index = batch_index
         self.total = total
-        self.pause_checker = pause_checker
-        self._abort = False
+        self.remaining_jobs = remaining_jobs
+        self.reserved_quota = reserved_quota
+        self.reserved_quota_key = reserved_quota_key
+        self._on_progress = on_progress
+        self._on_log = on_log
+        self._on_finished = on_finished
+        self._is_paused = is_paused
+        self._abort_event = threading.Event()
 
     def abort(self):
-        self._abort = True
+        self._abort_event.set()
 
     def run(self):
         def _progress(pct, msg, _batch=self.batch_index, _total=self.total, _pair_idx=self.pair.index):
-            if self.pause_checker:
-                self.pause_checker()
-            if self._abort:
+            if self._abort_event.is_set():
                 raise InterruptedError("Render đã bị dừng")
             # Replace [pair.index] with [batch/total] for correct progress display
             msg_with_batch = msg.replace(f"[{_pair_idx}]", f"[{_batch}/{_total}]")
-            self.progress.emit(_pair_idx, pct, msg_with_batch)
+            self._on_progress(_pair_idx, pct, msg_with_batch)
 
         def _log(line):
-            self.log_line.emit(line)
+            self._on_log(line)
 
         try:
-            out = render_pair(self.pair, self.config, _progress, _log, should_abort=lambda: self._abort)
-            self.done.emit(self.pair.index, out)
+            out = render_pair(
+                self.pair,
+                self.config,
+                _progress,
+                _log,
+                should_abort=self._abort_event.is_set,
+                is_paused=self._is_paused,
+                remaining_jobs=self.remaining_jobs,
+            )
+            self._on_finished(self.pair.index, "done", out, self)
         except InterruptedError:
-            self.error.emit(self.pair.index, "Đã dừng")
+            self._on_finished(self.pair.index, "aborted", "Đã dừng", self)
         except Exception as e:
-            self.error.emit(self.pair.index, str(e))
+            self._on_finished(self.pair.index, "error", str(e), self)
 
 
 class RenderWorker(QThread):
@@ -65,212 +92,391 @@ class RenderWorker(QThread):
 
     def __init__(self, pairs: list[FilePair], config: RenderConfig, parent=None):
         super().__init__(parent)
-        self.pairs = pairs
+        self.pairs = list(pairs)
         self.config = config
+
+        # Synchronization for cross-thread control (UI thread <-> RenderWorker <-> SingleRenderJob)
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._abort = False
         self._paused = False
-        self._pause_mutex = QMutex()
-        self._pause_condition = QWaitCondition()
-        
-        # State tracking
-        self._active_jobs = {}         # pair.index -> SingleRenderJob
-        self._pending_pairs = list(pairs)
-        self._total = len(pairs)
+
+        # Shared state guarded by self._lock
+        self._active_jobs: dict[str, SingleRenderJob] = {}
+        self._finished_queue: list[tuple[str, str, str, SingleRenderJob]] = []
+        self._job_progress: dict[str, float] = {}
+        self._job_messages: dict[str, str] = {}
+        self._completed_pairs: set[str] = set()
+        self._last_progress_emit = 0.0
+
+        # Worker-thread-only scheduling state
+        self._pending_pairs: list[FilePair] = list(self.pairs)
+        self._total = len(self.pairs)
         self._success = 0
         self._errors = 0
-        self._job_progress = {}        # pair.index -> float (percent)
-        self._job_messages = {}        # pair.index -> str (last status msg)
-        self._completed_pairs = set()
         self._license_mgr = None
         self._last_license_check = 0.0
-        self._last_progress_emit = 0.0
         self._entitlements = None      # core.entitlements.Entitlements, refreshed with the license check
         self._license_key = ""         # active key, for scoping the render quota
 
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
     def abort(self):
-        self._abort = True
-        self.resume()
-        for job in list(self._active_jobs.values()):
+        with self._cond:
+            self._abort = True
+            self._paused = False
+            jobs_to_abort = list(self._active_jobs.values())
+            self._cond.notify_all()
+        for job in jobs_to_abort:
             job.abort()
-        self.quit()
 
     def pause(self):
-        with QMutexLocker(self._pause_mutex):
-            self._paused = True
-        self.paused.emit()
+        should_emit = False
+        with self._cond:
+            if not self._paused and not self._abort:
+                self._paused = True
+                self._cond.notify_all()
+                should_emit = True
+        if should_emit:
+            self.paused.emit()
 
     def resume(self):
         should_emit = False
-        with QMutexLocker(self._pause_mutex):
+        with self._cond:
             if self._paused:
                 self._paused = False
-                self._pause_condition.wakeAll()
+                self._cond.notify_all()
                 should_emit = True
         if should_emit:
             self.resumed.emit()
 
-    def _wait_if_paused(self):
-        locker = QMutexLocker(self._pause_mutex)
-        while self._paused and not self._abort:
-            self._pause_condition.wait(self._pause_mutex)
-
     def run(self):
+        with self._lock:
+            self._active_jobs.clear()
+            self._finished_queue.clear()
+            self._job_progress.clear()
+            self._job_messages.clear()
+            self._completed_pairs.clear()
+            self._last_progress_emit = 0.0
+            aborted_before_start = self._abort
+
         self._success = 0
         self._errors = 0
-        self._active_jobs.clear()
         self._pending_pairs = list(self.pairs)
-        self._job_progress.clear()
-        self._job_messages.clear()
-        self._completed_pairs.clear()
+        self._total = len(self.pairs)
         self._last_license_check = 0.0
-        self._last_progress_emit = 0.0
         self._entitlements = None
         self._license_key = ""
+
+        if aborted_before_start:
+            self.stopped.emit()
+            return
 
         # If empty queue, exit immediately
         if not self.pairs:
             self.all_done.emit(0, 0)
             return
 
-        # Start initial concurrent batch
-        self._start_next_jobs()
+        max_concurrent = max(1, int(getattr(self.config, "max_concurrent_renders", 2) or 1))
+        stop_reason: Optional[str] = None
+        stop_message = ""
 
-        # Start local event loop to handle signals from SingleRenderJobs
-        self.exec()
+        while True:
+            # 1. Drain completed job notifications and join threads on this worker thread
+            with self._cond:
+                finished_batch = list(self._finished_queue)
+                self._finished_queue.clear()
 
-        # Event loop exited
-        if self._abort:
+            if finished_batch:
+                for idx, status, payload, job_thread in finished_batch:
+                    job_thread.join()
+                    with self._lock:
+                        self._active_jobs.pop(idx, None)
+                        if status != "aborted":
+                            self._completed_pairs.add(idx)
+                            self._job_progress[idx] = 100.0
+
+                    if status == "done":
+                        self._success += 1
+                        self.pair_done.emit(idx, payload)
+                    elif status == "error":
+                        if getattr(job_thread, "reserved_quota", False):
+                            self._refund_quota(
+                                f"pair #{idx} failed",
+                                license_key=getattr(job_thread, "reserved_quota_key", self._license_key),
+                            )
+                        self._errors += 1
+                        self.pair_error.emit(idx, payload)
+                    elif status == "aborted":
+                        if getattr(job_thread, "reserved_quota", False):
+                            self._refund_quota(
+                                f"pair #{idx} aborted",
+                                license_key=getattr(job_thread, "reserved_quota_key", self._license_key),
+                            )
+                if any(st != "aborted" for _i, st, _p, _t in finished_batch):
+                    self._emit_unified_progress(force=True)
+
+            with self._lock:
+                aborted_now = self._abort
+                paused_now = self._paused
+                active_count = len(self._active_jobs)
+                jobs_to_abort = list(self._active_jobs.values()) if aborted_now else []
+
+            if aborted_now:
+                self._pending_pairs.clear()
+                for job in jobs_to_abort:
+                    job.abort()
+
+            # 2. Launch new jobs when allowed and concurrency slots are available
+            if (
+                not aborted_now
+                and stop_reason is None
+                and not paused_now
+                and self._pending_pairs
+                and active_count < max_concurrent
+            ):
+                gate_reason, gate_msg = self._refresh_license_and_entitlements()
+                if gate_reason is not None:
+                    stop_reason = gate_reason
+                    stop_message = gate_msg
+                    self._pending_pairs.clear()
+                else:
+                    launch_reason, launch_msg = self._launch_available_jobs(max_concurrent)
+                    if launch_reason is not None:
+                        stop_reason = launch_reason
+                        stop_message = launch_msg
+                        self._pending_pairs.clear()
+
+            # 3. Check clean exit condition or wait for job completion / control event
+            with self._cond:
+                if self._finished_queue:
+                    continue
+                active_count = len(self._active_jobs)
+                aborted_now = self._abort
+
+                if active_count == 0 and (aborted_now or stop_reason is not None or not self._pending_pairs):
+                    break
+
+                if aborted_now:
+                    jobs_to_abort = list(self._active_jobs.values())
+                else:
+                    jobs_to_abort = []
+
+                if not jobs_to_abort:
+                    self._cond.wait(timeout=0.5)
+
+            if jobs_to_abort:
+                for job in jobs_to_abort:
+                    job.abort()
+                with self._cond:
+                    if not self._finished_queue:
+                        self._cond.wait(timeout=0.2)
+
+        with self._lock:
+            final_aborted = self._abort
+
+        if final_aborted:
             self.stopped.emit()
+        elif stop_reason == "license_expired":
+            self.license_expired.emit(stop_message)
+        elif stop_reason == "quota_exceeded":
+            self.quota_exceeded.emit(stop_message)
         else:
             self.all_done.emit(self._success, self._errors)
 
-    def _start_next_jobs(self):
-        if self._abort:
-            return
+    def _refund_quota(self, reason: str, license_key: Optional[str] = None) -> None:
+        """Refund a previously reserved daily render quota slot."""
+        key = self._license_key if license_key is None else license_key
+        try:
+            from core.render_quota import release_render
+            new_count = release_render(key)
+            logger.info("[RenderWorker] Refunded render quota slot (%s); today's count=%s", reason, new_count)
+        except Exception as e:
+            logger.warning("[RenderWorker] Failed to refund render quota slot (%s): %s", reason, e)
 
-        max_concurrent = getattr(self.config, "max_concurrent_renders", 2)
-
-        # License gate: check once when the batch starts, then at most once a
-        # minute — not on every queued item (the local part is a ~150ms process
-        # scan). The network round-trip is usually skipped: check_license()
-        # coalesces onto a cache refreshed within HEARTBEAT_COALESCE_MS, so a
-        # long batch only really re-verifies every ~10 min.
+    def _refresh_license_and_entitlements(self) -> tuple[Optional[str], str]:
+        """Run fail-closed license verification and core entitlement clamping on RenderWorker's thread."""
         now = time.monotonic()
-        if now - self._last_license_check > 60:
+        if self._entitlements is None or (now - self._last_license_check > 60):
             self._last_license_check = now
             try:
-                from core.license_manager import LicenseManager, LicenseStatus
-                from core.entitlements import Entitlements
+                from core.license_manager import LicenseManager
+                from core.entitlements import apply_to_render_config
+
                 if self._license_mgr is None:
                     self._license_mgr = LicenseManager()
                 info = self._license_mgr.check_license(force_refresh=False)
-                if info.status in [LicenseStatus.EXPIRED, LicenseStatus.REVOKED,
-                                   LicenseStatus.INVALID, LicenseStatus.SECURITY_VIOLATION]:
-                    self._abort = True
-                    self.license_expired.emit(
-                        "Thời hạn bản quyền đã kết thúc. Video đang chạy dở sẽ hoàn tất, "
-                        "nhưng các video còn lại trong hàng chờ đã bị ngắt.")
-                    self.quit()
-                    return
-                self._entitlements = Entitlements.from_license(info)
+                if not info.is_valid:
+                    raw = info.raw_data if isinstance(getattr(info, "raw_data", None), dict) else {}
+                    err_obj = raw.get("error") if isinstance(raw.get("error"), dict) else {}
+                    detail = str(err_obj.get("message") or "").strip()
+                    status_name = getattr(getattr(info, "status", None), "value", str(getattr(info, "status", "unknown")))
+                    logger.warning("[RenderWorker] License check failed (status=%s): %s", status_name, detail or "invalid")
+                    msg = (
+                        f"Xác thực bản quyền thất bại ({status_name}): {detail} "
+                        "Video đang chạy dở sẽ hoàn tất, nhưng các video còn lại trong hàng chờ đã bị ngắt."
+                        if detail
+                        else "Thời hạn bản quyền đã kết thúc hoặc bản quyền không hợp lệ. "
+                        "Video đang chạy dở sẽ hoàn tất, nhưng các video còn lại trong hàng chờ đã bị ngắt."
+                    )
+                    return "license_expired", msg
+
+                self._entitlements = apply_to_render_config(self.config, info)
                 self._license_key = getattr(info, "key", "") or ""
-            except Exception:
-                pass
+            except Exception as e:
+                logger.exception("[RenderWorker] License/entitlement check raised exception; failing closed.")
+                return (
+                    "license_expired",
+                    f"Không thể xác thực bản quyền ({e}). Video đang chạy dở sẽ hoàn tất, "
+                    "nhưng các video còn lại trong hàng chờ đã bị ngắt.",
+                )
 
-        # Free-plan daily render quota: checked before popping each item (not
-        # throttled like the license check above) since a big batch can cross
-        # the cap well within the 60s license-check window. Scoped to the active
-        # key so renders done on another key (e.g. a Pro key) don't count.
-        if self._entitlements is not None and self._pending_pairs:
-            from core.render_quota import remaining_today
-            if remaining_today(self._entitlements.max_videos, self._license_key) == 0:
-                self._abort = True
-                self.quota_exceeded.emit(
-                    "Đã đạt giới hạn render trong ngày của gói Free. Video đang chạy dở sẽ hoàn tất, "
-                    "nhưng các video còn lại trong hàng chờ đã bị ngắt. Nâng cấp Pro để render không giới hạn.")
-                self.quit()
-                return
+        return None, ""
 
+    def _launch_available_jobs(self, max_concurrent: int) -> tuple[Optional[str], str]:
         started = 0
-        while len(self._active_jobs) < max_concurrent and self._pending_pairs:
+        while self._pending_pairs:
             if started > 0:
                 # Stagger concurrent launches slightly (250 ms) so N ffmpeg
                 # processes don't spike Disk I/O, RAM, and NVENC init on the
                 # exact same millisecond.
-                time.sleep(0.25)
-                if self._abort:
-                    return
-            pair = self._pending_pairs.pop(0)
-            
-            # Batch index is sequence number starting from 1
-            batch_index = self._total - len(self._pending_pairs)
-            
-            job = SingleRenderJob(pair, self.config, batch_index, self._total, self._wait_if_paused)
-            job.progress.connect(self._on_job_progress)
-            job.log_line.connect(self._on_job_log)
-            job.done.connect(self._on_job_done)
-            job.error.connect(self._on_job_error)
-            
-            self._active_jobs[pair.index] = job
-            job.start()
+                deadline = time.monotonic() + 0.25
+                with self._cond:
+                    while not self._abort and not self._paused:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        self._cond.wait(timeout=rem)
+                    if self._abort or self._paused:
+                        break
+
+            with self._cond:
+                if self._abort or self._paused:
+                    break
+                active_now = len(self._active_jobs)
+                if active_now >= max_concurrent or not self._pending_pairs:
+                    break
+
+            # Reserve daily quota slot atomically BEFORE launching each job
+            reserved_quota = False
+            if self._entitlements is None:
+                logger.error("[RenderWorker] Entitlements missing before job launch; failing closed.")
+                return (
+                    "license_expired",
+                    "Không thể xác thực quyền sử dụng bản quyền. Video đang chạy dở sẽ hoàn tất, "
+                    "nhưng các video còn lại trong hàng chờ đã bị ngắt.",
+                )
+            if self._entitlements.max_videos >= 0:
+                try:
+                    from core.render_quota import reserve_render
+                    ok, used = reserve_render(self._entitlements.max_videos, self._license_key)
+                except Exception as e:
+                    logger.exception("[RenderWorker] Quota reservation failed; failing closed.")
+                    return (
+                        "quota_exceeded",
+                        f"Không thể kiểm tra giới hạn render trong ngày ({e}). "
+                        "Video đang chạy dở sẽ hoàn tất, nhưng các video còn lại trong hàng chờ đã bị ngắt.",
+                    )
+                if not ok:
+                    logger.warning(
+                        "[RenderWorker] Daily render quota exceeded (%s/%s)",
+                        used,
+                        self._entitlements.max_videos,
+                    )
+                    return (
+                        "quota_exceeded",
+                        f"Đã đạt giới hạn render trong ngày của gói Free ({used}/{self._entitlements.max_videos}). "
+                        "Video đang chạy dở sẽ hoàn tất, nhưng các video còn lại trong hàng chờ đã bị ngắt. "
+                        "Nâng cấp Pro để render không giới hạn.",
+                    )
+                reserved_quota = True
+                logger.info(
+                    "[RenderWorker] Reserved render quota slot (%s/%s)",
+                    used,
+                    self._entitlements.max_videos,
+                )
+
+            with self._cond:
+                if self._abort or self._paused or len(self._active_jobs) >= max_concurrent or not self._pending_pairs:
+                    should_refund = reserved_quota
+                    job = None
+                else:
+                    should_refund = False
+                    remaining_jobs = len(self._active_jobs) + len(self._pending_pairs)
+                    pair = self._pending_pairs.pop(0)
+                    batch_index = self._total - len(self._pending_pairs)
+
+                    job = SingleRenderJob(
+                        pair=pair,
+                        config=copy.deepcopy(self.config),
+                        batch_index=batch_index,
+                        total=self._total,
+                        remaining_jobs=remaining_jobs,
+                        on_progress=self._on_job_progress,
+                        on_log=self._on_job_log,
+                        on_finished=self._on_job_finished,
+                        is_paused=self.is_paused,
+                        reserved_quota=reserved_quota,
+                        reserved_quota_key=self._license_key,
+                    )
+                    self._active_jobs[pair.index] = job
+
+            if should_refund:
+                self._refund_quota("launch aborted/paused before start")
+                break
+            if job is None:
+                break
+
+            try:
+                job.start()
+            except Exception as e:
+                logger.exception("[RenderWorker] Failed to start SingleRenderJob for pair #%s", job.pair.index)
+                with self._lock:
+                    self._active_jobs.pop(job.pair.index, None)
+                if reserved_quota:
+                    self._refund_quota(f"pair #{job.pair.index} thread start failed")
+                self._errors += 1
+                self.pair_error.emit(job.pair.index, str(e))
+                continue
+
             started += 1
 
-        # If no active jobs and no pending queue, stop event loop
-        if not self._active_jobs and not self._pending_pairs:
-            self.quit()
+        return None, ""
 
     def _on_job_progress(self, idx: str, pct: float, msg: str):
-        self._job_progress[idx] = pct
-        self._job_messages[idx] = msg
-        self._emit_unified_progress()
+        with self._lock:
+            self._job_progress[idx] = pct
+            self._job_messages[idx] = msg
+            emit_args = self._build_unified_progress_locked(force=False)
+        if emit_args is not None:
+            self.progress.emit(*emit_args)
 
     def _on_job_log(self, line: str):
         self.log_line.emit(line)
 
-    def _on_job_done(self, idx: str, out_path: str):
-        self._completed_pairs.add(idx)
-        self._job_progress[idx] = 100.0
-        self._success += 1
-
-        try:
-            from core.render_quota import record_render
-            record_render(getattr(self, "_license_key", ""))
-        except Exception:
-            pass
-
-        # Clean up job reference
-        if idx in self._active_jobs:
-            self._active_jobs[idx].wait()
-            del self._active_jobs[idx]
-
-        self.pair_done.emit(idx, out_path)
-        self._emit_unified_progress(force=True)
-        self._start_next_jobs()
-
-    def _on_job_error(self, idx: str, err_msg: str):
-        self._completed_pairs.add(idx)
-        self._job_progress[idx] = 100.0  # Count as done progress-wise
-        
-        # If it was aborted, we don't count it as a standard error
-        if err_msg != "Đã dừng":
-            self._errors += 1
-            self.pair_error.emit(idx, err_msg)
-
-        # Clean up job reference
-        if idx in self._active_jobs:
-            self._active_jobs[idx].wait()
-            del self._active_jobs[idx]
-
-        self._emit_unified_progress(force=True)
-        self._start_next_jobs()
+    def _on_job_finished(self, idx: str, status: str, payload: str, job: SingleRenderJob):
+        with self._cond:
+            self._finished_queue.append((idx, status, payload, job))
+            self._cond.notify_all()
 
     def _emit_unified_progress(self, force: bool = False):
+        with self._lock:
+            emit_args = self._build_unified_progress_locked(force=force)
+        if emit_args is not None:
+            self.progress.emit(*emit_args)
+
+    def _build_unified_progress_locked(self, force: bool = False) -> Optional[tuple[float, str]]:
         # Throttle UI repaints to at most 4 Hz (250 ms) during active renders
         # so multi-stream FFmpeg stdout lines never flood the Qt event loop.
         now = time.monotonic()
         if not force and (now - self._last_progress_emit) < 0.25:
-            return
+            return None
         self._last_progress_emit = now
+
+        if self._total <= 0:
+            return None
 
         # Calculate unified progress based on completed jobs and progress of active jobs
         total_pct_sum = 0.0
@@ -281,15 +487,15 @@ class RenderWorker(QThread):
                 total_pct_sum += self._job_progress.get(pair.index, 0.0)
 
         unified_pct = total_pct_sum / self._total
-        
+
         # Formulate a helpful status message
         active_msgs = []
-        for idx, job in self._active_jobs.items():
+        for idx in self._active_jobs:
             pct_val = self._job_progress.get(idx, 0.0)
             active_msgs.append(f"#{idx} ({pct_val:.0f}%)")
-            
+
         status_msg = f"Đang render: {', '.join(active_msgs)} | Tổng: {unified_pct:.1f}%"
-        self.progress.emit(unified_pct, status_msg)
+        return unified_pct, status_msg
 
 
 class PairingWorker(QThread):
