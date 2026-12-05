@@ -8,8 +8,12 @@ whole licence path (license_manager.py / security.py / entitlements.py). Nuitka
 compiles Python -> C -> machine code, so there is no bytecode to decompile.
 
 Usage:
-    python build_nuitka.py            # standalone folder (default)
-    python build_nuitka.py --onefile  # single .exe (slower start, more AV noise)
+    python build_nuitka.py                    # standalone folder (default)
+    python build_nuitka.py --onefile          # single .exe (slower start, more AV noise)
+    python build_nuitka.py --allow-missing-bin  # skip bin/ffmpeg.exe & ffprobe.exe check
+
+Environment:
+    ENCOMIE_BUILD_OUT  Optional override for final dist/zip output directory.
 
 Notes:
   * The C build runs OUTSIDE the project folder (in the temp dir) so the IDE's
@@ -27,13 +31,34 @@ import tempfile
 import subprocess
 from pathlib import Path
 
-APP_NAME = "EncoMie"
-ENTRY = "main.py"
-VERSION = "1.6.0"
+from packaging_manifest import (
+    APP_NAME,
+    APP_VERSION,
+    DATA_DIRS,
+    ENTRY,
+    HIDDEN_MODULES,
+    HIDDEN_PACKAGES,
+    ICON_PATH,
+    QT_PLUGINS,
+    ensure_required_binaries,
+)
+
+VERSION = APP_VERSION
+
+
+def resolve_output_dir() -> Path:
+    """Resolve portable build output directory (outside workspace by default)."""
+    env_out = os.environ.get("ENCOMIE_BUILD_OUT", "").strip()
+    if env_out:
+        return Path(env_out)
+    if Path("D:/").exists():
+        return Path("D:/EncoMie_App")
+    return Path(__file__).resolve().parent.parent / "EncoMie_App"
+
 
 # Final .exe/dist/zip land here, outside the project folder entirely (so the
 # IDE/AV/git don't see or scan the build output, and it survives a `git clean`).
-OUTPUT_DIR = Path("D:/EncoMie_App")
+OUTPUT_DIR = resolve_output_dir()
 
 
 def step(msg: str) -> None:
@@ -71,50 +96,58 @@ def kill_stale_builders() -> None:
                        capture_output=True)
 
 
-def run_nuitka(build_dir: Path, onefile: bool) -> Path:
+def build_nuitka_cmd(build_dir: Path, onefile: bool) -> list[str]:
+    qt_plugins_flag = (
+        "--include-qt-plugins=sensible,multimedia"
+        if QT_PLUGINS == ("sensible", "multimedia")
+        else f"--include-qt-plugins={','.join(QT_PLUGINS)}"
+    )
     cmd = [
         sys.executable, "-m", "nuitka",
         "--standalone",
         "--assume-yes-for-downloads",
         "--enable-plugin=pyqt6",
-        "--include-qt-plugins=sensible,multimedia",
+        qt_plugins_flag,
         "--windows-console-mode=disable",
-        "--windows-icon-from-ico=Asset/Img/Logo.ico",
-        "--include-data-dir=Asset=Asset",
-        "--include-data-dir=presets=presets",
-        "--include-package=nacl",
-        "--include-module=_cffi_backend",
-        "--include-module=core.entitlements",
-        "--include-module=core.hardware_id",
-        "--include-module=core.render_quota",
-        "--include-module=core.render_coord",
-        "--include-module=core.app_paths",
+        f"--windows-icon-from-ico={ICON_PATH}",
+    ]
+    for data_dir in DATA_DIRS:
+        cmd.append(f"--include-data-dir={data_dir}={data_dir}")
+    for pkg in HIDDEN_PACKAGES:
+        cmd.append(f"--include-package={pkg}")
+
+    # Keep critical One-Word / QtMultimedia flags explicit and extend with manifest modules.
+    explicit_modules = ("core.word_aligner", "PyQt6.QtMultimedia")
+    cmd.extend([
         "--include-module=core.word_aligner",
         "--include-module=PyQt6.QtMultimedia",
-        "--include-module=core.color_preview",
-        "--include-module=core.curves",
-        "--include-module=ui.color_grade_panel",
-        "--include-module=ui.curve_editor",
-        "--include-module=ui.collapsible_section",
-        "--include-module=ui.theme",
-        "--include-module=ui.icons",
-        "--include-module=ui.color_picker",
-        "--include-module=ui.media_widgets",
-        "--include-module=ui.layer_canvas_utils",
+    ])
+    seen_modules = set(explicit_modules)
+    for mod in HIDDEN_MODULES:
+        if mod not in seen_modules:
+            cmd.append(f"--include-module={mod}")
+            seen_modules.add(mod)
+
+    cmd.extend([
         "--python-flag=no_asserts",
         "--python-flag=no_docstrings",
         f"--company-name={APP_NAME}",
         f"--product-name={APP_NAME}",
-        f"--file-version={VERSION}",
-        f"--product-version={VERSION}",
-        "--file-description=EncoMie Auto Video Editor",
+        f"--file-version={APP_VERSION}",
+        f"--product-version={APP_VERSION}",
+        f"--file-description={APP_NAME} Auto Video Editor",
         f"--output-dir={build_dir}",
         f"--output-filename={APP_NAME}.exe",
         "--remove-output",
-    ]
+    ])
     if onefile:
         cmd.append("--onefile")
     cmd.append(ENTRY)
+    return cmd
+
+
+def run_nuitka(build_dir: Path, onefile: bool) -> Path:
+    cmd = build_nuitka_cmd(build_dir, onefile)
 
     print("  " + " ".join(cmd), flush=True)
     for attempt in (1, 2):
@@ -146,6 +179,11 @@ def main() -> None:
     root = Path(__file__).resolve().parent
     os.chdir(root)
     onefile = "--onefile" in sys.argv
+    allow_missing_bin = "--allow-missing-bin" in sys.argv
+    output_dir = resolve_output_dir()
+
+    step(f"Checking bundled FFmpeg binaries ({APP_NAME} v{APP_VERSION})")
+    ensure_required_binaries(root, allow_missing=allow_missing_bin)
 
     step("Installing runtime dependencies (requirements.txt)")
     req = root / "requirements.txt"
@@ -164,15 +202,15 @@ def main() -> None:
     step("Cleaning previous output")
     kill_stale_builders()
     robust_rmtree(build_dir)
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    robust_rmtree(OUTPUT_DIR / "dist")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    robust_rmtree(output_dir / "dist")
     build_dir.mkdir(parents=True, exist_ok=True)
 
     step("Compiling with Nuitka (this takes a while)")
     produced = run_nuitka(build_dir, onefile)
 
-    step(f"Assembling {OUTPUT_DIR / 'dist'} + FFmpeg")
-    dist_root = OUTPUT_DIR / "dist" / APP_NAME
+    step(f"Assembling {output_dir / 'dist'} + FFmpeg")
+    dist_root = output_dir / "dist" / APP_NAME
     dist_root.mkdir(parents=True, exist_ok=True)
 
     if onefile:
@@ -193,10 +231,10 @@ def main() -> None:
         print("[WARNING] bin/ not found — place ffmpeg.exe / ffprobe.exe manually.")
 
     step("Creating distribution ZIP")
-    zip_base = OUTPUT_DIR / f"{APP_NAME}_Windows_nuitka"
+    zip_base = output_dir / f"{APP_NAME}_Windows_nuitka"
     if zip_base.with_suffix(".zip").exists():
         zip_base.with_suffix(".zip").unlink()
-    shutil.make_archive(str(zip_base), "zip", OUTPUT_DIR / "dist", APP_NAME)
+    shutil.make_archive(str(zip_base), "zip", output_dir / "dist", APP_NAME)
 
     step("Cleaning temp build dir")
     robust_rmtree(build_dir)
