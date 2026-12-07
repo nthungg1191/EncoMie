@@ -26,6 +26,10 @@ class VideoLayoutPreview(QWidget):
         self._is_crop_mode = False
         self._eyedropper_active = False
         self._bg_zoom = 100.0
+        self._bg_blur = 0.0
+        self._bg_color_grade = None
+        self._bg_grade_cache = None
+        self._bg_before_after = False
         
         # Actual preview frames (background and layers)
         self._bg_image = None
@@ -84,6 +88,14 @@ class VideoLayoutPreview(QWidget):
 
     def set_bg_blur(self, sigma: float):
         self._bg_blur = max(0.0, float(sigma))
+        self.update()
+
+    def set_bg_color_grade(self, cg):
+        self._bg_color_grade = cg
+        self.update()
+
+    def set_bg_before_after(self, enabled: bool):
+        self._bg_before_after = bool(enabled)
         self.update()
 
     def set_layer_image(self, index: int, img: QImage | None):
@@ -200,7 +212,20 @@ class VideoLayoutPreview(QWidget):
         self._ws_x, self._ws_y, self._ws_w_rendered, self._ws_h_rendered = vx, vy, vw, vh
         p.fillRect(vx, vy, vw, vh, QColor("#18191c"))
         if self._bg_image and not self._bg_image.isNull():
-            bg_img = self._bg_image
+            orig_bg = self._bg_image
+            bg_img = orig_bg
+            bg_cg = getattr(self, "_bg_color_grade", None)
+            cg_active = bg_cg is not None and getattr(bg_cg, "is_active", lambda: False)()
+            if cg_active:
+                from core.color_preview import grade_cache_key, grade_qimage
+                gck = (orig_bg.cacheKey(), grade_cache_key(bg_cg))
+                gcache = getattr(self, "_bg_grade_cache", None)
+                if gcache and gcache[0] == gck:
+                    bg_img = gcache[1]
+                else:
+                    bg_img = grade_qimage(orig_bg, bg_cg, max_dim=960)
+                    self._bg_grade_cache = (gck, bg_img)
+
             img_w = bg_img.width()
             img_h = bg_img.height()
             bg_blur = float(getattr(self, "_bg_blur", 0.0) or 0.0)
@@ -221,10 +246,33 @@ class VideoLayoutPreview(QWidget):
             draw_h = int(img_h * img_scale * zoom)
             draw_x = vx + (vw - draw_w) // 2
             draw_y = vy + (vh - draw_h) // 2
-            p.save()
-            p.setClipRect(vx, vy, vw, vh)
-            p.drawImage(QRect(draw_x, draw_y, draw_w, draw_h), bg_img)
-            p.restore()
+            draw_rect = QRect(draw_x, draw_y, draw_w, draw_h)
+            ws_rect = QRect(vx, vy, vw, vh)
+
+            if getattr(self, "_bg_before_after", False) and cg_active:
+                split_x = vx + vw // 2
+                p.save()
+                p.setClipRect(QRect(vx, vy, split_x - vx, vh))
+                p.drawImage(draw_rect, orig_bg)
+                p.restore()
+                p.save()
+                p.setClipRect(QRect(split_x, vy, vx + vw - split_x, vh))
+                p.drawImage(draw_rect, bg_img)
+                from core.color_preview import paint_vignette
+                paint_vignette(p, ws_rect, bg_cg)
+                p.restore()
+                p.save()
+                p.setPen(QPen(QColor("#e5993e"), 2))
+                p.drawLine(split_x, vy, split_x, vy + vh)
+                p.restore()
+            else:
+                p.save()
+                p.setClipRect(ws_rect)
+                p.drawImage(draw_rect, bg_img)
+                if cg_active:
+                    from core.color_preview import paint_vignette
+                    paint_vignette(p, ws_rect, bg_cg)
+                p.restore()
         
         # Workspace Border
         p.setPen(QPen(QColor("#26282e"), 1))
@@ -755,15 +803,17 @@ class VideoLayoutPreview(QWidget):
         """Approximate this layer's colour grade for the preview (LUT excluded)."""
         cg = getattr(cfg, "color_grade", None)
         if cg is None or not getattr(cg, "is_active", lambda: False)() or img.isNull():
+            if hasattr(self, "_graded_images_cache"):
+                self._graded_images_cache.pop(index, None)
             return img
         if not hasattr(self, "_graded_images_cache"):
             self._graded_images_cache = {}
-        sig = (img.cacheKey(), repr(cg.curve_m), repr(cg.curve_r), repr(cg.curve_g), repr(cg.curve_b))
+        from core.color_preview import grade_cache_key, grade_qimage
+        sig = (img.cacheKey(), grade_cache_key(cg))
         cached = self._graded_images_cache.get(index)
         if cached and cached[0] == sig:
             return cached[1]
         try:
-            from core.color_preview import grade_qimage
             out = grade_qimage(img, cg)
         except Exception:
             out = img

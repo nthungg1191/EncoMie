@@ -28,7 +28,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit, QProgressBar, QSplitter, QCheckBox, QSlider,
     QSizePolicy, QMessageBox,
     QFrame, QGridLayout, QAbstractItemView, QTabWidget,
-    QScrollArea, QLayout
+    QScrollArea, QLayout, QStackedWidget, QButtonGroup
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QRunnable, QThreadPool, QObject, QTimer
 from PyQt6.QtGui import QColor, QImage, QKeySequence
@@ -403,6 +403,8 @@ class MainWindow(QMainWindow):
         self._apply_theme()
         install_spinbox_behavior(self)
         self._create_menu_bar()
+        # Fail closed on Pro UI features until async startup license check resolves
+        self._apply_entitlements_to_ui(None)
         self._apply_saved_settings()
         self._log_debug("MainWindow initialized")
         # Defer everything that shells out so the window paints immediately.
@@ -543,6 +545,8 @@ class MainWindow(QMainWindow):
             return
         if info.status == LicenseStatus.SERVER_ERROR:
             self._log_debug("Startup license check encountered SERVER_ERROR.")
+            if self._license_info is None:
+                self._apply_entitlements_to_ui(None)
             return
         self._license_info = info
         self._apply_entitlements_to_ui(info)
@@ -1270,6 +1274,25 @@ class MainWindow(QMainWindow):
         if save and hasattr(self, "_save_timer"):
             self._save_timer.start(1000)
 
+    def _on_bg_color_grade_changed(self, save: bool = True):
+        if getattr(self, "_loading_state", False):
+            return
+        if not hasattr(self, "bg_color_panel"):
+            return
+        cg = self.bg_color_panel.get_config()
+        if hasattr(self, "video_layout_preview") and hasattr(self.video_layout_preview, "set_bg_color_grade"):
+            self.video_layout_preview.set_bg_color_grade(cg)
+        if hasattr(self, "preview_widget") and hasattr(self.preview_widget, "set_bg_color_grade"):
+            self.preview_widget.set_bg_color_grade(cg)
+        if save and hasattr(self, "_save_timer"):
+            self._save_timer.start(1000)
+
+    def _on_bg_before_after_toggled(self, enabled: bool):
+        if hasattr(self, "video_layout_preview") and hasattr(self.video_layout_preview, "set_bg_before_after"):
+            self.video_layout_preview.set_bg_before_after(enabled)
+        if hasattr(self, "preview_widget") and hasattr(self.preview_widget, "set_bg_before_after"):
+            self.preview_widget.set_bg_before_after(enabled)
+
     def _on_preview_bg_zoom_changed(self, val: float):
         if hasattr(self, "spn_bg_zoom"):
             self.spn_bg_zoom.blockSignals(True)
@@ -1287,9 +1310,18 @@ class MainWindow(QMainWindow):
             from core.entitlements import Entitlements
             ent = Entitlements.from_license(info)
             locked = not ent.color_grade
+            if hasattr(self, "bg_color_panel") and hasattr(self.bg_color_panel, "set_locked"):
+                self.bg_color_panel.set_locked(locked)
+                self._on_bg_color_grade_changed(save=False)
+                if locked:
+                    self._on_bg_before_after_toggled(False)
             for ctrl in list(getattr(self, "logo_layers", [])) + list(getattr(self, "video_layer_widgets", [])):
                 if hasattr(ctrl, "set_color_locked"):
                     ctrl.set_color_locked(locked)
+            if hasattr(self, "preview_widget") and getattr(self, "logo_layers", None):
+                self._update_logo_preview_frames(save=False)
+            if hasattr(self, "video_layout_preview") and getattr(self, "video_layer_widgets", None):
+                self._on_video_layer_changed(save=False)
             if hasattr(self, "style_panel") and hasattr(self.style_panel, "set_one_word_locked"):
                 ow_locked = not ent.one_word_caption
                 self.style_panel.set_one_word_locked(ow_locked)
@@ -1520,16 +1552,139 @@ class MainWindow(QMainWindow):
         tab_sub_lay.addWidget(grp_timing)
         self.inspector_tab_widget.addTab(tab_sub, "Phụ đề")
 
-        # Tab 1: Layer Configuration
+        # Tab 1: Layer Configuration (Nền + Lớp L1–L5)
         tab_layer = QWidget()
         tab_layer_lay = QVBoxLayout(tab_layer)
         tab_layer_lay.setContentsMargins(0, 4, 0, 0)
-        tab_layer_lay.setSpacing(8)
+        tab_layer_lay.setSpacing(6)
 
-        # Add pre-instantiated layer tab widgets
-        tab_layer_lay.addWidget(self.layer_tab_widget)
-        tab_layer_lay.addWidget(self.video_tab_widget)
-        
+        # Compact scope switcher: [ Nền | Lớp L1–L5 ]
+        scope_bar = QFrame(tab_layer)
+        scope_bar.setStyleSheet(
+            "QFrame { background: #131417; border: 1px solid #26282e; border-radius: 4px; }"
+        )
+        scope_lay = QHBoxLayout(scope_bar)
+        scope_lay.setContentsMargins(2, 2, 2, 2)
+        scope_lay.setSpacing(2)
+        self._layer_scope_group = QButtonGroup(tab_layer)
+        self._layer_scope_group.setExclusive(True)
+        _scope_btn_qss = (
+            "QPushButton { font-size: 11px; font-weight: 600; border: none; border-radius: 3px;"
+            " background: transparent; color: #9499a6; padding: 3px 8px; }"
+            "QPushButton:hover { color: #eceef2; }"
+            "QPushButton:checked { background: #e5993e; color: #111214; font-weight: 700; }"
+        )
+        self._btn_scope_bg = QPushButton("Nền", scope_bar)
+        self._btn_scope_bg.setCheckable(True)
+        self._btn_scope_bg.setFixedHeight(24)
+        self._btn_scope_bg.setStyleSheet(_scope_btn_qss)
+        self._btn_scope_layers = QPushButton("Lớp L1–L5", scope_bar)
+        self._btn_scope_layers.setCheckable(True)
+        self._btn_scope_layers.setFixedHeight(24)
+        self._btn_scope_layers.setStyleSheet(_scope_btn_qss)
+        self._layer_scope_group.addButton(self._btn_scope_bg, 0)
+        self._layer_scope_group.addButton(self._btn_scope_layers, 1)
+        scope_lay.addWidget(self._btn_scope_bg, 1)
+        scope_lay.addWidget(self._btn_scope_layers, 1)
+        tab_layer_lay.addWidget(scope_bar)
+
+        self._layer_scope_stack = QStackedWidget(tab_layer)
+
+        # Page 0: Background settings (Zoom, Blur, Lumetri Color)
+        bg_scroll = QScrollArea(self._layer_scope_stack)
+        bg_scroll.setWidgetResizable(True)
+        bg_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        bg_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        bg_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        bg_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollBar:vertical { width: 6px; background: transparent; border-radius: 3px; }"
+            "QScrollBar::handle:vertical { background: #31343d; border-radius: 3px; min-height: 20px; }"
+            "QScrollBar::handle:vertical:hover { background: #454954; }"
+        )
+        bg_page = QWidget()
+        bg_page.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        bg_page_lay = QVBoxLayout(bg_page)
+        bg_page_lay.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        bg_page_lay.setContentsMargins(0, 2, 0, 4)
+        bg_page_lay.setSpacing(8)
+
+        grp_bg_geom = QGroupBox("Khung hình nền", bg_page)
+        grp_bg_geom.setStyleSheet("QGroupBox { font-size: 11px; font-weight: 600; }")
+        bg_geom_lay = QVBoxLayout(grp_bg_geom)
+        bg_geom_lay.setContentsMargins(6, 6, 6, 6)
+        bg_geom_lay.setSpacing(6)
+
+        self.spn_bg_zoom = QDoubleSpinBox(grp_bg_geom)
+        self.spn_bg_zoom.setRange(20, 300)
+        self.spn_bg_zoom.setProperty("spinDebugName", "export.bg_zoom")
+        self.spn_bg_zoom.setDecimals(0)
+        self.spn_bg_zoom.setValue(100.0)
+        self.spn_bg_zoom.setSingleStep(5.0)
+        self.spn_bg_zoom.setSuffix(" %")
+        self.spn_bg_zoom.setToolTip(
+            "Tỷ lệ thu phóng video nền (100% = vừa khung, >100% = phóng to. Giữ Ctrl + cuộn chuột trên Preview để thu phóng)"
+        )
+        self.spn_bg_zoom.valueChanged.connect(self._on_bg_zoom_changed)
+
+        self.spn_bg_blur = QDoubleSpinBox(grp_bg_geom)
+        self.spn_bg_blur.setRange(0.0, 25.0)
+        self.spn_bg_blur.setProperty("spinDebugName", "export.bg_blur")
+        self.spn_bg_blur.setDecimals(1)
+        self.spn_bg_blur.setValue(0.0)
+        self.spn_bg_blur.setSingleStep(0.5)
+        self.spn_bg_blur.setToolTip("Làm nhòe video nền bằng Gaussian Blur (0 = không nhòe)")
+        self.spn_bg_blur.valueChanged.connect(self._on_bg_blur_changed)
+
+        for _spn in (self.spn_bg_zoom, self.spn_bg_blur):
+            _spn.setMinimumWidth(84)
+            _spn.setMaximumWidth(110)
+            _spn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            _spn.setAlignment(Qt.AlignmentFlag.AlignRight)
+
+        bg_fx_flow = FlowWidget()
+        bg_fx_flow.add_field("Thu phóng:", self.spn_bg_zoom, input_width=84)
+        bg_fx_flow.add_field("Làm nhòe:", self.spn_bg_blur, input_width=84)
+        bg_geom_lay.addWidget(bg_fx_flow)
+        bg_page_lay.addWidget(grp_bg_geom)
+
+        grp_bg_color = QGroupBox("Chỉnh màu nền", bg_page)
+        grp_bg_color.setStyleSheet("QGroupBox { font-size: 11px; font-weight: 600; }")
+        bg_color_lay = QVBoxLayout(grp_bg_color)
+        bg_color_lay.setContentsMargins(6, 6, 6, 6)
+        bg_color_lay.setSpacing(6)
+        from ui.color_grade_panel import ColorGradePanel
+        self.bg_color_panel = ColorGradePanel(
+            grp_bg_color,
+            show_vignette=True,
+            show_before_after=True,
+            title="Màu sắc (Lumetri)",
+        )
+        self.bg_color_panel.changed.connect(self._on_bg_color_grade_changed)
+        self.bg_color_panel.beforeAfterToggled.connect(self._on_bg_before_after_toggled)
+        bg_color_lay.addWidget(self.bg_color_panel)
+        bg_page_lay.addWidget(grp_bg_color)
+        bg_page_lay.addStretch(1)
+
+        bg_scroll.setWidget(bg_page)
+        self._layer_scope_stack.addWidget(bg_scroll)
+
+        # Page 1: Overlay Layers L1–L5 (Edit Sub / Edit Video)
+        layers_host = QWidget(self._layer_scope_stack)
+        layers_host_lay = QVBoxLayout(layers_host)
+        layers_host_lay.setContentsMargins(0, 0, 0, 0)
+        layers_host_lay.setSpacing(0)
+        layers_host_lay.addWidget(self.layer_tab_widget)
+        layers_host_lay.addWidget(self.video_tab_widget)
+        self._layer_scope_stack.addWidget(layers_host)
+
+        self._btn_scope_bg.clicked.connect(lambda: self._layer_scope_stack.setCurrentIndex(0))
+        self._btn_scope_layers.clicked.connect(lambda: self._layer_scope_stack.setCurrentIndex(1))
+        self._btn_scope_bg.setChecked(True)
+        self._layer_scope_stack.setCurrentIndex(0)
+
+        tab_layer_lay.addWidget(self._layer_scope_stack, 1)
+
         # Initially, show image layers, hide video layers
         self.layer_tab_widget.setVisible(True)
         self.video_tab_widget.setVisible(False)
@@ -1669,36 +1824,6 @@ class MainWindow(QMainWindow):
 
         r_lay.addLayout(speed_row)
 
-        # Thu phóng video nền (gọn, không nút 100%, không mô tả)
-        zoom_row = QHBoxLayout()
-        zoom_row.setSpacing(6)
-        zoom_lbl = QLabel("Thu phóng nền:", grp_render)
-        zoom_lbl.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
-        zoom_lbl.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-        zoom_row.addWidget(zoom_lbl)
-
-        self.spn_bg_zoom = QDoubleSpinBox(grp_render)
-        self.spn_bg_zoom.setRange(20, 300)
-        self.spn_bg_zoom.setProperty("spinDebugName", "export.bg_zoom")
-        self.spn_bg_zoom.setDecimals(0)
-        self.spn_bg_zoom.setValue(100.0)
-        self.spn_bg_zoom.setSingleStep(5.0)
-        self.spn_bg_zoom.setSuffix(" %")
-        self.spn_bg_zoom.setToolTip("Tỷ lệ thu phóng video nền (100% = vừa khung, >100% = phóng to. Giữ Ctrl + cuộn chuột trên Preview để thu phóng)")
-        self.spn_bg_zoom.valueChanged.connect(self._on_bg_zoom_changed)
-        zoom_row.addWidget(self.spn_bg_zoom, 1)
-
-        r_lay.addLayout(zoom_row)
-
-        self.spn_bg_blur = QDoubleSpinBox(grp_render)
-        self.spn_bg_blur.setRange(0.0, 25.0)
-        self.spn_bg_blur.setProperty("spinDebugName", "export.bg_blur")
-        self.spn_bg_blur.setDecimals(1)
-        self.spn_bg_blur.setValue(0.0)
-        self.spn_bg_blur.setSingleStep(0.5)
-        self.spn_bg_blur.setToolTip("Làm nhòe video nền bằng Gaussian Blur (0 = không nhòe)")
-        self.spn_bg_blur.valueChanged.connect(self._on_bg_blur_changed)
-
         perf_flow = FlowWidget()
         perf_flow.add_field("FPS:", self.cmb_fps, input_width=78)
         perf_flow.add_field("Luồng:", self.spn_concurrent, input_width=78)
@@ -1708,12 +1833,7 @@ class MainWindow(QMainWindow):
         speed_flow.add_field("Chậm min:", self.spn_slow_min, input_width=78)
         speed_flow.add_field("Chậm max:", self.spn_slow_max, input_width=78)
         r_lay.addWidget(speed_flow)
-
-        bg_fx_flow = FlowWidget()
-        bg_fx_flow.add_field("Thu phóng:", self.spn_bg_zoom, input_width=78)
-        bg_fx_flow.add_field("Làm nhòe:", self.spn_bg_blur, input_width=78)
-        r_lay.addWidget(bg_fx_flow)
-        for label in (fps_lbl, concurrent_lbl, speed_lbl, min_lbl, max_lbl, zoom_lbl):
+        for label in (fps_lbl, concurrent_lbl, speed_lbl, min_lbl, max_lbl):
             label.hide()
         tab_export_lay.addWidget(grp_render)
 
@@ -1847,7 +1967,7 @@ class MainWindow(QMainWindow):
                 )
                 field.setMinimumContentsLength(8)
 
-        for label in (min_lbl, max_lbl, zoom_lbl):
+        for label in (min_lbl, max_lbl):
             label.setMinimumWidth(56)
             label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             label.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
@@ -1953,6 +2073,8 @@ class MainWindow(QMainWindow):
             self.spn_bg_zoom.setValue(bg_zoom_val)
             bg_blur_val = float(s.get("bg_blur", 0.0))
             self.spn_bg_blur.setValue(bg_blur_val)
+            if hasattr(self, "bg_color_panel"):
+                self.bg_color_panel.set_config(s.get("bg_color_grade"))
 
             # Tolerate legacy int-saved fps values (30) and the old "23" for 23.976.
             _fps_saved = str(s.get("fps", "30"))
@@ -2124,6 +2246,7 @@ class MainWindow(QMainWindow):
         self._active_preset = saved_active_preset
         self._on_bg_zoom_changed(self.spn_bg_zoom.value(), save=False)
         self._on_bg_blur_changed(self.spn_bg_blur.value(), save=False)
+        self._on_bg_color_grade_changed(save=False)
         self._update_logo_preview_frames(save=False)
         self._on_video_layer_changed(save=False)
         self._on_resolution_changed()
@@ -2146,6 +2269,7 @@ class MainWindow(QMainWindow):
                 "slow_max": self.spn_slow_max.value(),
                 "bg_zoom": self.spn_bg_zoom.value(),
                 "bg_blur": self.spn_bg_blur.value(),
+                "bg_color_grade": self.bg_color_panel.get_config().to_dict() if hasattr(self, "bg_color_panel") else None,
             },
             "pairs": [
                 {
@@ -2210,6 +2334,7 @@ class MainWindow(QMainWindow):
             "slow_max": self.spn_slow_max.value(),
             "bg_zoom": self.spn_bg_zoom.value(),
             "bg_blur": self.spn_bg_blur.value(),
+            "bg_color_grade": self.bg_color_panel.get_config().to_dict() if hasattr(self, "bg_color_panel") else None,
             "codec": CODECS[self.cmb_codec.currentIndex()][1],
             "fps": self.cmb_fps.currentData(),
             "use_gpu": True,
@@ -2404,6 +2529,7 @@ class MainWindow(QMainWindow):
                 "slow_max": self.spn_slow_max.value(),
                 "bg_zoom": self.spn_bg_zoom.value(),
                 "bg_blur": self.spn_bg_blur.value(),
+                "bg_color_grade": self.bg_color_panel.get_config().to_dict() if hasattr(self, "bg_color_panel") else None,
             },
             "pairs": matched_pairs,
         }
@@ -2579,6 +2705,7 @@ class MainWindow(QMainWindow):
                 slow_max=self.spn_slow_max.value(),
                 bg_zoom=self.spn_bg_zoom.value(),
                 bg_blur=self.spn_bg_blur.value(),
+                bg_color_grade=self.bg_color_panel.get_config() if hasattr(self, "bg_color_panel") else None,
                 codec=codec_val,
                 use_gpu="nvenc" in codec_val,
                 logo_path=None,
@@ -2608,6 +2735,7 @@ class MainWindow(QMainWindow):
                 slow_max=self.spn_slow_max.value(),
                 bg_zoom=self.spn_bg_zoom.value(),
                 bg_blur=self.spn_bg_blur.value(),
+                bg_color_grade=self.bg_color_panel.get_config() if hasattr(self, "bg_color_panel") else None,
                 codec=codec_val,
                 use_gpu="nvenc" in codec_val,
                 logo_path=layer1.path if (layer1 and layer1.enabled) else None,
@@ -2887,15 +3015,22 @@ class MainWindow(QMainWindow):
             return
         if not video_files:
             self.preview_widget.set_frame(None)
+            if hasattr(self, "bg_color_panel"):
+                self.bg_color_panel.set_histogram_image(None)
             return
         path = video_files[0]
         if not os.path.exists(path) or path.lower().endswith(_AUDIO_ONLY_EXTS):
             self.preview_widget.set_frame(None)
+            if hasattr(self, "bg_color_panel"):
+                self.bg_color_panel.set_histogram_image(None)
             return
         if not hasattr(self, "_video_frame_cache"):
             self._video_frame_cache = {}
         if path in self._video_frame_cache:
-            self.preview_widget.set_frame(self._video_frame_cache[path])
+            img_cached = self._video_frame_cache[path]
+            self.preview_widget.set_frame(img_cached)
+            if hasattr(self, "bg_color_panel"):
+                self.bg_color_panel.set_histogram_image(img_cached)
             return
         if path in self.running_extractions:
             return
@@ -2912,7 +3047,10 @@ class MainWindow(QMainWindow):
             self._add_frame_to_cache(path, image)
             video_files = self.pick_bg.selected_files()
             if video_files and video_files[0] == path and hasattr(self, "preview_widget"):
-                self.preview_widget.set_frame(self._video_frame_cache.get(path, image))
+                img_out = self._video_frame_cache.get(path, image)
+                self.preview_widget.set_frame(img_out)
+                if hasattr(self, "bg_color_panel"):
+                    self.bg_color_panel.set_histogram_image(img_out)
 
     def _on_pair_selection_changed(self):
         """Update preview background and subtitle text when a pair is selected in the table."""
@@ -3222,6 +3360,8 @@ class MainWindow(QMainWindow):
         if bg_files:
             bg_img = get_cached_frame(bg_files[0])
         self.video_layout_preview.set_bg_image(bg_img)
+        if hasattr(self, "bg_color_panel"):
+            self.bg_color_panel.set_histogram_image(bg_img)
 
         # 2. Update each of the 5 layers
         for idx, widget in enumerate(self.video_layer_widgets):
@@ -3281,6 +3421,9 @@ class MainWindow(QMainWindow):
 
     def _select_layer_tab(self, tab_widget, layers, index: int):
         if 1 <= index <= len(layers):
+            if hasattr(self, "_layer_scope_stack") and hasattr(self, "_btn_scope_layers"):
+                self._btn_scope_layers.setChecked(True)
+                self._layer_scope_stack.setCurrentIndex(1)
             tab_widget.setCurrentIndex(index - 1)
 
     def _apply_layer_moved(self, layers, index: int, t: int, b: int, l: int, r: int, on_changed):

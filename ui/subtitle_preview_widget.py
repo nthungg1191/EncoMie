@@ -481,6 +481,9 @@ class LiveFramePreview(SubtitlePreviewWidget):
         self._bg_zoom: float = 100.0
         self._bg_blur: float = 0.0
         self._bg_blur_cache = None
+        self._bg_color_grade = None
+        self._bg_grade_cache = None
+        self._bg_before_after: bool = False
         self._logo_img: QImage | None = None
         self._logo_path: str | None = None
         self._logo_position: int = 0
@@ -533,6 +536,16 @@ class LiveFramePreview(SubtitlePreviewWidget):
     def set_bg_blur(self, sigma: float):
         """Set background Gaussian blur sigma (0.0..25.0)."""
         self._bg_blur = max(0.0, float(sigma))
+        self.update()
+
+    def set_bg_color_grade(self, cg):
+        """Set background Lumetri ColorGrade (Pro) and refresh preview."""
+        self._bg_color_grade = cg
+        self.update()
+
+    def set_bg_before_after(self, enabled: bool):
+        """Toggle side-by-side Before/After split on the background preview."""
+        self._bg_before_after = bool(enabled)
         self.update()
 
     def set_logo(self, logo_path: str | None, position: int, size: int, opacity: float):
@@ -736,6 +749,8 @@ class LiveFramePreview(SubtitlePreviewWidget):
             tuple(tuple(p) for p in cg.curve_g),
             tuple(tuple(p) for p in cg.curve_b),
         )
+        from core.color_preview import grade_cache_key, grade_qimage
+        sig = (img.cacheKey(), grade_cache_key(cg))
         cached = self._graded_logos_cache.get(index)
         if cached and cached[0] == sig:
             return cached[1]
@@ -1224,10 +1239,37 @@ class LiveFramePreview(SubtitlePreviewWidget):
                 ck = (bg_img.cacheKey(), round(eff_sigma, 2))
                 if self._bg_blur_cache and self._bg_blur_cache[0] == ck:
                     bg_img = self._bg_blur_cache[1]
+            orig_bg = self._frame_img
+            bg_img = orig_bg
+            bg_cg = getattr(self, "_bg_color_grade", None)
+            cg_active = bg_cg is not None and getattr(bg_cg, "is_active", lambda: False)()
+            if cg_active:
+                from core.color_preview import grade_cache_key, grade_qimage
+                gck = (orig_bg.cacheKey(), grade_cache_key(bg_cg))
+                if self._bg_grade_cache and self._bg_grade_cache[0] == gck:
+                    bg_img = self._bg_grade_cache[1]
                 else:
+                    bg_img = grade_qimage(orig_bg, bg_cg, max_dim=960)
+                    self._bg_grade_cache = (gck, bg_img)
+
+            def _maybe_blur(img_in: QImage) -> QImage:
+                iw = img_in.width()
+                if self._bg_blur > 0.001 and iw > 0:
+                    eff_sigma = max(0.2, self._bg_blur * (iw / float(target_w))) if iw < target_w else self._bg_blur
+                    ck = (img_in.cacheKey(), round(eff_sigma, 2))
+                    if self._bg_blur_cache and self._bg_blur_cache[0] == ck:
+                        return self._bg_blur_cache[1]
                     from ui.layer_canvas_utils import apply_blur
                     bg_img = apply_blur(bg_img, eff_sigma)
                     self._bg_blur_cache = (ck, bg_img)
+                    blurred = apply_blur(img_in, eff_sigma)
+                    self._bg_blur_cache = (ck, blurred)
+                    return blurred
+                return img_in
+
+            bg_img = _maybe_blur(bg_img)
+            img_w = bg_img.width()
+            img_h = bg_img.height()
 
             img_scale = min(vw / float(img_w), vh / float(img_h)) if img_w > 0 and img_h > 0 else 1.0
             zoom = getattr(self, "_bg_zoom", 100.0) / 100.0
@@ -1235,11 +1277,40 @@ class LiveFramePreview(SubtitlePreviewWidget):
             draw_h = int(img_h * img_scale * zoom)
             draw_x = vx + (vw - draw_w) // 2
             draw_y = vy + (vh - draw_h) // 2
+            draw_rect = QRect(draw_x, draw_y, draw_w, draw_h)
+            ws_rect = QRect(vx, vy, vw, vh)
 
             p.save()
             p.setClipRect(vx, vy, vw, vh)
             p.drawImage(QRect(draw_x, draw_y, draw_w, draw_h), bg_img)
             p.restore()
+            if self._bg_before_after and cg_active:
+                split_x = vx + vw // 2
+                # Left half: original ungraded background
+                p.save()
+                p.setClipRect(QRect(vx, vy, split_x - vx, vh))
+                p.drawImage(draw_rect, orig_bg)
+                p.restore()
+                # Right half: graded background + vignette
+                p.save()
+                p.setClipRect(QRect(split_x, vy, vx + vw - split_x, vh))
+                p.drawImage(draw_rect, bg_img)
+                from core.color_preview import paint_vignette
+                paint_vignette(p, ws_rect, bg_cg)
+                p.restore()
+                # Split divider
+                p.save()
+                p.setPen(QPen(QColor("#e5993e"), 2))
+                p.drawLine(split_x, vy, split_x, vy + vh)
+                p.restore()
+            else:
+                p.save()
+                p.setClipRect(ws_rect)
+                p.drawImage(draw_rect, bg_img)
+                if cg_active:
+                    from core.color_preview import paint_vignette
+                    paint_vignette(p, ws_rect, bg_cg)
+                p.restore()
 
         # Draw logo layers (using the target resolution's coordinates)
         self._draw_logo(p, vx, vy, vw, vh, scale_factor)
