@@ -116,14 +116,27 @@ def _identity_curve():
 
 @dataclass
 class ColorGrade:
-    """Per-layer Curves adjustment (ffmpeg `curves`). Each channel is a list of
-    [x, y] control points in 0..1 with a fixed endpoint at x=0 and x=1; an
-    unchanged channel stays [[0,0],[1,1]] (identity)."""
+    """Lumetri Color (Lite) adjustment for background or overlay layers.
+
+    Supports Basic Correction (Exposure, Contrast, Highlights, Shadows,
+    Saturation, Temperature), PCHIP RGB/Master Curves, and radial Vignette.
+    Backward-compatible with legacy curve-only dicts.
+    """
     enabled: bool = False
+    preset: str = ""
+    exposure: float = 0.0
+    contrast: float = 0.0
+    highlights: float = 0.0
+    shadows: float = 0.0
+    saturation: float = 100.0
+    temperature: float = 0.0
     curve_m: list = field(default_factory=_identity_curve)  # master (all channels)
     curve_r: list = field(default_factory=_identity_curve)
     curve_g: list = field(default_factory=_identity_curve)
     curve_b: list = field(default_factory=_identity_curve)
+    vignette_amount: float = 0.0
+    vignette_midpoint: float = 50.0
+    vignette_feather: float = 75.0
 
     def _channels(self):
         return (("m", self.curve_m), ("r", self.curve_r), ("g", self.curve_g), ("b", self.curve_b))
@@ -131,43 +144,149 @@ class ColorGrade:
     def is_active(self) -> bool:
         if not self.enabled:
             return False
-        from core.curves import is_identity
-        return any(not is_identity(pts) for _, pts in self._channels())
+        from core.color_lut import is_basic_default, has_any_curve, has_vignette
+        return (not is_basic_default(self)) or has_any_curve(self) or has_vignette(self)
+
+    def has_color_lut(self) -> bool:
+        if not self.enabled:
+            return False
+        from core.color_lut import is_basic_default, has_any_curve
+        return (not is_basic_default(self)) or has_any_curve(self)
 
     def to_dict(self) -> dict:
         return {
-            "enabled": self.enabled,
+            "enabled": bool(self.enabled),
+            "preset": str(self.preset or ""),
+            "exposure": float(self.exposure),
+            "contrast": float(self.contrast),
+            "highlights": float(self.highlights),
+            "shadows": float(self.shadows),
+            "saturation": float(self.saturation),
+            "temperature": float(self.temperature),
             "curve_m": [list(p) for p in self.curve_m],
             "curve_r": [list(p) for p in self.curve_r],
             "curve_g": [list(p) for p in self.curve_g],
             "curve_b": [list(p) for p in self.curve_b],
+            "vignette_amount": float(self.vignette_amount),
+            "vignette_midpoint": float(self.vignette_midpoint),
+            "vignette_feather": float(self.vignette_feather),
         }
 
     @classmethod
     def from_dict(cls, d: Optional[dict]) -> "ColorGrade":
-        d = d or {}
+        import math as _math
+
+        if not isinstance(d, dict):
+            d = {}
 
         def _pts(key):
             raw = d.get(key)
             if not isinstance(raw, list) or len(raw) < 2:
                 return _identity_curve()
-            return [[float(p[0]), float(p[1])] for p in raw]
+            parsed: list[list[float]] = []
+            for p in raw[:64]:
+                if not isinstance(p, (list, tuple)) or len(p) < 2:
+                    return _identity_curve()
+                try:
+                    x, y = float(p[0]), float(p[1])
+                except (TypeError, ValueError):
+                    return _identity_curve()
+                if not (_math.isfinite(x) and _math.isfinite(y)):
+                    return _identity_curve()
+                parsed.append([max(0.0, min(1.0, x)), max(0.0, min(1.0, y))])
+            return parsed if len(parsed) >= 2 else _identity_curve()
+
+        def _flt(key, default, lo, hi):
+            raw_v = d.get(key, default)
+            if raw_v is None or isinstance(raw_v, bool):
+                return default
+            try:
+                val = float(raw_v)
+            except (TypeError, ValueError):
+                return default
+            if not _math.isfinite(val):
+                return default
+            return max(lo, min(hi, val))
 
         return cls(
             enabled=bool(d.get("enabled", False)),
-            curve_m=_pts("curve_m"), curve_r=_pts("curve_r"),
-            curve_g=_pts("curve_g"), curve_b=_pts("curve_b"),
+            preset=str(d.get("preset", "") or ""),
+            exposure=_flt("exposure", 0.0, -2.5, 2.0),
+            contrast=_flt("contrast", 0.0, -60.0, 80.0),
+            highlights=_flt("highlights", 0.0, -100.0, 100.0),
+            shadows=_flt("shadows", 0.0, -100.0, 100.0),
+            saturation=_flt("saturation", 100.0, 0.0, 200.0),
+            temperature=_flt("temperature", 0.0, -100.0, 100.0),
+            curve_m=_pts("curve_m"),
+            curve_r=_pts("curve_r"),
+            curve_g=_pts("curve_g"),
+            curve_b=_pts("curve_b"),
+            vignette_amount=_flt("vignette_amount", 0.0, 0.0, 100.0),
+            vignette_midpoint=_flt("vignette_midpoint", 50.0, 15.0, 85.0),
+            vignette_feather=_flt("vignette_feather", 75.0, 15.0, 100.0),
         )
 
+    @classmethod
+    def from_preset(cls, preset_id: str, *, enabled: bool = True) -> "ColorGrade":
+        from core.color_lut import LUMETRI_PRESET_MAP
+        p = LUMETRI_PRESET_MAP.get(preset_id) or LUMETRI_PRESET_MAP["default"]
+        return cls.from_dict({**p, "preset": p["id"], "enabled": enabled})
 
-def _build_color_filter(cg: Optional["ColorGrade"]) -> str:
-    """Translate a ColorGrade into an ffmpeg `curves` fragment (no in/out pads)."""
+
+def _build_color_filter(
+    cg: Optional["ColorGrade"],
+    *,
+    temp_dir: Optional[Path] = None,
+    allow_vignette: bool = False,
+) -> str:
+    """Translate a ColorGrade into an FFmpeg filter fragment (no in/out pads).
+
+    - Curve-only configs keep the lightweight `curves=interp=pchip:...` path.
+    - Basic Correction (or Basic + Curves) bakes a content-hashed 17^3 Adobe
+      `.cube` LUT and emits `lut3d=file='...':interp=tetrahedral`.
+    - When `allow_vignette=True` and `vignette_amount > 0`, appends
+      `vignette=angle=<rad>:eval=init` (computed once at filter init).
+    """
     if not cg or not cg.is_active():
         return ""
+    from core.color_lut import (
+        has_any_curve,
+        has_vignette,
+        is_basic_default,
+        vignette_angle_rad,
+        write_cube_lut,
+    )
     from core.curves import is_identity, format_points, bake_points
-    parts = [f"{ch}='{format_points(bake_points(pts))}'"
-             for ch, pts in cg._channels() if not is_identity(pts)]
-    return ("curves=interp=pchip:" + ":".join(parts)) if parts else ""
+
+    filters: list[str] = []
+    if is_basic_default(cg):
+        if has_any_curve(cg):
+            parts = [
+                f"{ch}='{format_points(bake_points(pts))}'"
+                for ch, pts in cg._channels()
+                if not is_identity(pts)
+            ]
+            if parts:
+                filters.append("curves=interp=pchip:" + ":".join(parts))
+    else:
+        lut_dir = Path(temp_dir) if temp_dir is not None else (Path(tempfile.gettempdir()) / "encomie_luts")
+        cube_path = write_cube_lut(cg, lut_dir, size=17)
+        escaped_cube = _escape_ffmpeg_filter_path(str(cube_path))
+        filters.append(f"lut3d=file='{escaped_cube}':interp=tetrahedral")
+
+    if allow_vignette and has_vignette(cg):
+        angle = vignette_angle_rad(
+            cg.vignette_amount,
+            cg.vignette_midpoint,
+            getattr(cg, "vignette_feather", 75.0),
+        )
+        if angle > 0.001:
+            if filters:
+                # Convert gbrp -> yuv420p once so vignette runs natively in YUV (+10% FPS)
+                filters.append("format=yuv420p")
+            filters.append(f"vignette=angle={angle:.4f}:eval=init")
+
+    return ",".join(filters)
 
 
 @dataclass
@@ -182,6 +301,7 @@ class RenderConfig:
     slow_max: float = 45.0
     bg_zoom: float = 100.0
     bg_blur: float = 0.0
+    bg_color_grade: Optional[ColorGrade] = None
     codec: str = "hevc_nvenc"
     resolution: str = "1280x720"
     use_gpu: bool = True
@@ -1339,6 +1459,7 @@ def build_ffmpeg_cmd(
     config: RenderConfig,
     cpu: Optional[dict] = None,
     use_hwaccel_decode: Optional[bool] = None,
+    temp_dir: Optional[Path] = None,
 ) -> list[str]:
     speed_factor = slow_pct / 100.0
     pts_expr = f"PTS/{speed_factor:.4f}"
@@ -1537,6 +1658,14 @@ def build_ffmpeg_cmd(
             f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
         ])
 
+    bg_cg_filter = _build_color_filter(
+        getattr(config, "bg_color_grade", None),
+        temp_dir=temp_dir,
+        allow_vignette=True,
+    )
+    if bg_cg_filter:
+        vf_parts.append(bg_cg_filter)
+
     bg_blur = float(getattr(config, "bg_blur", 0.0) or 0.0)
     if bg_blur > 0.001:
         vf_parts.append(f"gblur=sigma={bg_blur:.2f}:steps=2")
@@ -1654,7 +1783,11 @@ def build_ffmpeg_cmd(
 
         # Per-layer colour grade (Pro), applied after keying/despill so the key
         # colour isn't shifted before it's matched.
-        _cg = _build_color_filter(getattr(layer, "color_grade", None))
+        _cg = _build_color_filter(
+            getattr(layer, "color_grade", None),
+            temp_dir=temp_dir,
+            allow_vignette=False,
+        )
         grade_filter = f"{_cg}," if _cg else ""
 
         # Working pixel format:
@@ -1947,6 +2080,7 @@ def render_pair(
                 output_path=output_path,
                 config=config,
                 cpu=plan,
+                temp_dir=temp_dir,
             )
 
             if _DEV_MODE:
@@ -1976,6 +2110,7 @@ def render_pair(
                         config=config,
                         cpu=plan,
                         use_hwaccel_decode=False,
+                        temp_dir=temp_dir,
                     )
                     _run_ffmpeg(
                         cmd_cpu_dec, audio_duration, _progress, _log, pair.index, should_abort,

@@ -84,12 +84,25 @@ def apply_to_render_config(config, info) -> Entitlements:
             # HEVC). An explicit libx265 pick is left untouched.
             config.codec = "libx264"
 
-    # Per-layer colour grade gating -------------------------------------
+    # Background & per-layer colour grade gating (Pro) ------------------
     if not ent.color_grade:
+        bg_cg = getattr(config, "bg_color_grade", None)
+        if bg_cg is not None:
+            if hasattr(bg_cg, "enabled"):
+                bg_cg.enabled = False
+            elif isinstance(bg_cg, dict):
+                bg_cg["enabled"] = False
+            else:
+                config.bg_color_grade = None
         for layer in (getattr(config, "layers", None) or []):
             cg = getattr(layer, "color_grade", None)
             if cg is not None:
-                cg.enabled = False
+                if hasattr(cg, "enabled"):
+                    cg.enabled = False
+                elif isinstance(cg, dict):
+                    cg["enabled"] = False
+                else:
+                    layer.color_grade = None
 
     # One-Word Caption gating (Pro) -------------------------------------
     if not ent.one_word_caption:
