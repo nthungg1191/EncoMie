@@ -104,11 +104,16 @@ def apply_to_render_config(config, info) -> Entitlements:
                 else:
                     layer.color_grade = None
 
-    # One-Word Caption gating (Pro) -------------------------------------
+    # One-Word / Word-by-Word Caption gating (Pro) ----------------------
     if not ent.one_word_caption:
         sub_style = getattr(config, "subtitle_style", None)
-        if sub_style is not None and getattr(sub_style, "one_word_enabled", False):
-            sub_style.one_word_enabled = False
+        if sub_style is not None:
+            if getattr(sub_style, "one_word_enabled", False):
+                sub_style.one_word_enabled = False
+            if hasattr(sub_style, "word_caption_mode"):
+                sub_style.word_caption_mode = "one_word"
+            if hasattr(sub_style, "word_highlight_bg_enabled"):
+                sub_style.word_highlight_bg_enabled = False
 
     # Layer count gating ----------------------------------------------------
     layers = getattr(config, "layers", None)

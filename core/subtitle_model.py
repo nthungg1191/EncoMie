@@ -8,7 +8,29 @@ SubtitleStylePreset — a named style configuration saved as JSON.
 """
 
 from dataclasses import asdict, dataclass, field, fields
+import math
 from pathlib import Path
+import re
+
+_HEX_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
+
+
+def _sanitize_hex_color(val, fallback: str) -> str:
+    s = str(val or "").strip()
+    return s if _HEX_COLOR_RE.fullmatch(s) else fallback
+
+
+def _sanitize_int(val, default: int, lo: int, hi: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        fv = float(val)
+        if not math.isfinite(fv):
+            return default
+        iv = int(fv)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return lo if iv < lo else (hi if iv > hi else iv)
 
 
 @dataclass
@@ -91,12 +113,20 @@ class SubtitleStyle:
     margin_l: int = 20
     margin_r: int = 20
 
-    # ---- One-Word Caption (Pro) ----
+    # ---- Word-by-Word / One-Word Caption (Pro) ----
     one_word_enabled: bool = False
-    one_word_max_words: int = 1      # 1, 2, or 3 words per cue
+    one_word_max_words: int = 1          # 1, 2, or 3 words per cue (one_word mode)
     one_word_uppercase: bool = True
     one_word_strip_punct: bool = True
     one_word_audio_sync: bool = True
+    word_caption_mode: str = "one_word"  # "one_word" | "highlight" | "accumulate"
+    word_group_max_words: int = 0        # 0 = full SRT sentence; 4/6/8 = chunk size
+    word_highlight_color: str = "#FFE600"
+    word_highlight_bg_enabled: bool = False
+    word_highlight_bg_color: str = "#E5993E"
+    word_dim_unspoken: bool = False
+    word_highlight_latest: bool = True
+    word_accumulate_fixed_pos: bool = False
 
     @staticmethod
     def from_preset(preset: "SubtitleStyle") -> "SubtitleStyle":
@@ -115,16 +145,39 @@ class SubtitleStylePreset(SubtitleStyle):
 
     @classmethod
     def from_dict(cls, data: dict) -> "SubtitleStylePreset":
+        if not isinstance(data, dict):
+            data = {}
         defaults = cls(name="Unnamed")
         kwargs = {f.name: data.get(f.name, getattr(defaults, f.name)) for f in fields(cls)}
+        if kwargs.get("word_caption_mode") not in ("one_word", "highlight", "accumulate"):
+            kwargs["word_caption_mode"] = "one_word"
+        kwargs["one_word_max_words"] = _sanitize_int(kwargs.get("one_word_max_words", 1), 1, 1, 3)
+        kwargs["word_group_max_words"] = _sanitize_int(kwargs.get("word_group_max_words", 0), 0, 0, 20)
+        for col_key, fallback in (
+            ("font_color", "#FFFFFF"),
+            ("stroke_color", "#000000"),
+            ("bg_color", "#000000"),
+            ("shadow_color", "#000000"),
+            ("word_highlight_color", "#FFE600"),
+            ("word_highlight_bg_color", "#E5993E"),
+        ):
+            kwargs[col_key] = _sanitize_hex_color(kwargs.get(col_key), fallback)
         return cls(**kwargs)
 
     def to_ass_color(self, hex_color: str, alpha: float = 1.0) -> str:
         """Convert hex RGB + opacity to ASS color string &HAABBGGRR."""
-        r = int(hex_color[1:3], 16)
-        g = int(hex_color[3:5], 16)
-        b = int(hex_color[5:7], 16)
-        a = int((1.0 - alpha) * 255)
+        col = _sanitize_hex_color(hex_color, "#FFFFFF")
+        r = int(col[1:3], 16)
+        g = int(col[3:5], 16)
+        b = int(col[5:7], 16)
+        try:
+            a_f = float(alpha)
+            if not math.isfinite(a_f):
+                a_f = 1.0
+        except (TypeError, ValueError):
+            a_f = 1.0
+        a_f = max(0.0, min(1.0, a_f))
+        a = int((1.0 - a_f) * 255)
         return f"&H{a:02X}{b:02X}{g:02X}{r:02X}"
 
 

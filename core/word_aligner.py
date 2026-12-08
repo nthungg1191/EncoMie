@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import array
 from collections import OrderedDict
+from dataclasses import dataclass
 import logging
 import math
 import os
@@ -355,6 +356,357 @@ def _group_word_spans(
     return grouped
 
 
+@dataclass
+class WordSpan:
+    """Single aligned word with millisecond timing."""
+
+    text: str
+    start_ms: int
+    end_ms: int
+
+
+@dataclass
+class WordGroup:
+    """A sentence or phrase displayed together with per-word timestamps."""
+
+    words: list[WordSpan]
+    start_ms: int
+    end_ms: int
+
+
+def _extract_envelope_context(
+    audio_path: Optional[str],
+    *,
+    audio_sync: bool,
+    max_duration_s: Optional[float],
+    frame_ms: int,
+    cancel_check: Optional[Callable[[], bool]],
+) -> tuple[bool, list[float], list[float], float, float]:
+    rms: list[float] = []
+    db: list[float] = []
+    if audio_sync and audio_path and os.path.exists(audio_path):
+        try:
+            rms, db = extract_speech_envelope(
+                audio_path,
+                max_duration_s=(max_duration_s + 1.0) if max_duration_s else None,
+                frame_ms=frame_ms,
+                cancel_check=cancel_check,
+            )
+        except Exception as exc:
+            _log.warning(
+                "Speech envelope extraction failed for %s; falling back to syllable timing: %s",
+                audio_path,
+                exc,
+            )
+            rms, db = [], []
+
+    use_waveform = bool(rms and db)
+    if not use_waveform:
+        return False, [], [], -40.0, -36.0
+
+    n_tot = len(db)
+    noise_floor = _percentile(db, 10)
+    speech_peak = _percentile(db, 95)
+    thresh_db = max(-48.0, min(-28.0, noise_floor + 0.30 * (speech_peak - noise_floor)))
+    min_peak_db = speech_peak - 24.0
+    smooth = [
+        sum(rms[max(0, i - 1) : min(n_tot, i + 2)]) / float(min(n_tot, i + 2) - max(0, i - 1))
+        for i in range(n_tot)
+    ]
+    return True, db, smooth, thresh_db, min_peak_db
+
+
+def _align_single_entry_spans(
+    entry: SubtitleEntry,
+    *,
+    use_waveform: bool,
+    db: list[float],
+    smooth: list[float],
+    thresh_db: float,
+    min_peak_db: float,
+    frame_ms: int,
+) -> list[tuple[str, int, int]]:
+    words = tokenize_entry(entry.text)
+    if not words:
+        return []
+    s_ms = entry.start_ms()
+    e_ms = entry.end_ms()
+    if e_ms <= s_ms:
+        return []
+
+    if not use_waveform:
+        return _split_syllable_fallback(words, s_ms, e_ms)
+
+    n_tot = len(db)
+    f0 = max(0, min(n_tot - 1, s_ms // frame_ms))
+    f1 = max(f0 + 1, min(n_tot, (e_ms + frame_ms - 1) // frame_ms))
+    islands = _find_speech_islands(db[f0:f1], thresh_db, min_peak_db)
+    if not islands:
+        return _split_syllable_fallback(words, s_ms, e_ms)
+
+    while len(islands) > len(words):
+        best_g = min(range(len(islands) - 1), key=lambda idx: islands[idx + 1][0] - islands[idx][1])
+        islands[best_g] = (islands[best_g][0], islands[best_g + 1][1])
+        del islands[best_g + 1]
+
+    weights = [estimate_word_weight(w) for w in words]
+    groups = _partition_words_dp(words, weights, islands)
+
+    out: list[tuple[str, int, int]] = []
+    for (ia, ib), w_idxs in zip(islands, groups):
+        if not w_idxs:
+            continue
+        abs_a = f0 + ia
+        abs_b = f0 + ib
+        seg_s = max(s_ms, abs_a * frame_ms - 20)
+        seg_e = min(e_ms, abs_b * frame_ms + 10)
+        if seg_e <= seg_s:
+            seg_e = seg_s + len(w_idxs) * 10
+
+        if len(w_idxs) == 1:
+            out.append((words[w_idxs[0]], seg_s, seg_e))
+            continue
+
+        sub_w = [weights[idx] for idx in w_idxs]
+        tot_sub = sum(sub_w) or 1.0
+        seg_dur = seg_e - seg_s
+        min_w = min(80, max(1, seg_dur // len(w_idxs)))
+        cuts = [seg_s]
+        acc = 0.0
+        for k in range(len(w_idxs) - 1):
+            acc += sub_w[k]
+            nom = seg_s + seg_dur * (acc / tot_sub)
+            local_dur = seg_dur * (min(sub_w[k], sub_w[k + 1]) / tot_sub)
+            win_ms = min(85.0, max(30.0, 0.35 * local_dur))
+            lo_f = max(abs_a + 1, int((nom - win_ms) / frame_ms))
+            hi_f = min(abs_b - 1, int((nom + win_ms) / frame_ms))
+            if hi_f > lo_f:
+                win = smooth[lo_f : hi_f + 1]
+                mx = max(win) + 1e-9
+                best_f = lo_f
+                best_sc = 1e9
+                L = len(win)
+                for idx_w, val in enumerate(win):
+                    rel = -1.0 + 2.0 * idx_w / max(1, L - 1)
+                    sc = (val / mx) + 0.18 * rel * rel
+                    if sc < best_sc:
+                        best_sc = sc
+                        best_f = lo_f + idx_w
+                nom = best_f * frame_ms
+            nom = max(cuts[-1] + min_w, min(seg_e - min_w * (len(w_idxs) - 1 - k), nom))
+            cuts.append(int(round(nom)))
+        cuts.append(seg_e)
+
+        for k, idx in enumerate(w_idxs):
+            ws = cuts[k]
+            we = max(ws + 1, cuts[k + 1])
+            out.append((words[idx], ws, we))
+    return out
+
+
+def _split_spans_into_chunks(
+    spans: list[tuple[str, int, int]],
+    max_words: int,
+) -> list[list[tuple[str, int, int]]]:
+    """Split a long list of word spans into natural chunks of <= `max_words`,
+    preferring splits at punctuation or the longest inter-word speech pause."""
+    if not spans:
+        return []
+    if max_words <= 0 or len(spans) <= max_words:
+        return [spans]
+
+    chunks: list[list[tuple[str, int, int]]] = []
+    pos = 0
+    n = len(spans)
+    while pos < n:
+        rem = n - pos
+        if rem <= max_words:
+            chunks.append(spans[pos:n])
+            break
+        # Search for a natural split point in [max(2, max_words // 2), max_words]
+        lo = max(2, max_words // 2)
+        hi = max_words
+        best_cut = pos + max_words
+        best_score = -1e9
+        for length in range(lo, hi + 1):
+            cut_idx = pos + length
+            if cut_idx >= n:
+                best_cut = n
+                break
+            prev_txt, _ps, prev_e = spans[cut_idx - 1]
+            _nt, next_s, _ne = spans[cut_idx]
+            pause_ms = max(0, next_s - prev_e)
+            punct_bonus = 0.0
+            if _MAJOR_PUNCT_RE.search(prev_txt):
+                punct_bonus = 600.0
+            elif _MINOR_PUNCT_RE.search(prev_txt):
+                punct_bonus = 300.0
+            # Slight preference for balanced / fuller chunks when no pause or punctuation
+            fill_bonus = (length / float(max_words)) * 60.0
+            score = punct_bonus + min(400.0, float(pause_ms)) + fill_bonus
+            if score > best_score:
+                best_score = score
+                best_cut = cut_idx
+        chunks.append(spans[pos:best_cut])
+        pos = best_cut
+    return chunks
+
+
+def _finalize_word_group(
+    raw_spans: list[tuple[str, int, int]],
+    *,
+    uppercase: bool,
+    strip_punct: bool,
+) -> Optional[WordGroup]:
+    words: list[WordSpan] = []
+    for txt, ws, we in raw_spans:
+        formatted = format_caption_text(txt, uppercase=uppercase, strip_punct=strip_punct)
+        if not formatted:
+            continue
+        s = max(0, int(ws))
+        e = max(s + 1, int(we))
+        words.append(WordSpan(text=formatted, start_ms=s, end_ms=e))
+    if not words:
+        return None
+    # Bridge/clamp consecutive words inside the same group so there is never an
+    # empty-box flicker on intra-sentence pauses (>=250ms) and never double-drawn
+    # overlapping text when word-level SRT cues overlap.
+    for i in range(len(words) - 1):
+        nxt_s = max(words[i].start_ms + 1, words[i + 1].start_ms)
+        words[i + 1].start_ms = nxt_s
+        if words[i + 1].end_ms <= nxt_s:
+            words[i + 1].end_ms = nxt_s + 1
+        words[i].end_ms = nxt_s
+    return WordGroup(
+        words=words,
+        start_ms=words[0].start_ms,
+        end_ms=max(words[-1].end_ms, words[0].start_ms + 1),
+    )
+
+
+def _clamp_non_overlapping_groups(groups: list[WordGroup]) -> list[WordGroup]:
+    """Ensure consecutive WordGroups never overlap on screen (matches 60s Preview)."""
+    if len(groups) <= 1:
+        return groups
+    groups.sort(key=lambda g: (g.start_ms, g.end_ms))
+    cleaned: list[WordGroup] = []
+    for grp in groups:
+        if cleaned and grp.start_ms < cleaned[-1].end_ms:
+            prev = cleaned[-1]
+            cut = max(prev.start_ms + 1, grp.start_ms)
+            prev.end_ms = cut
+            trimmed = []
+            for w in prev.words:
+                if w.start_ms >= cut:
+                    break
+                trimmed.append(WordSpan(text=w.text, start_ms=w.start_ms, end_ms=min(w.end_ms, cut)))
+            if trimmed:
+                prev.words = trimmed
+                prev.end_ms = max(prev.start_ms + 1, trimmed[-1].end_ms)
+            else:
+                cleaned.pop()
+        if grp.end_ms > grp.start_ms and grp.words:
+            cleaned.append(grp)
+    return cleaned
+
+
+def align_entries_to_word_groups(
+    entries: list[SubtitleEntry],
+    *,
+    audio_path: Optional[str] = None,
+    max_words_per_group: int = 0,
+    uppercase: bool = False,
+    strip_punct: bool = False,
+    audio_sync: bool = True,
+    max_duration_s: Optional[float] = None,
+    frame_ms: int = 10,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> list[WordGroup]:
+    """Align SRT entries into sentence/phrase `WordGroup`s with per-word timestamps.
+
+    Used by `highlight` (Active Word Highlight) and `accumulate` (Word-by-Word Reveal).
+    Works seamlessly on both sentence-level SRTs and already word-level SRTs.
+    """
+    if not entries:
+        return []
+
+    if max_duration_s is not None and max_duration_s > 0:
+        limit_ms = int(max_duration_s * 1000)
+        work_entries = [e for e in entries if e.start_ms() < limit_ms]
+    else:
+        work_entries = entries
+
+    if not work_entries:
+        return []
+
+    req_max = max(0, int(max_words_per_group or 0))
+    groups_out: list[WordGroup] = []
+
+    # 1. Word-level SRT input (e.g. Whisper/CapCut): regroup into readable phrases
+    if is_already_word_level(work_entries):
+        eff_max = req_max if req_max > 0 else 6
+        cur: list[tuple[str, int, int]] = []
+        for e in work_entries:
+            if cancel_check and cancel_check():
+                break
+            toks = tokenize_entry(e.text)
+            if not toks:
+                continue
+            s_ms, e_ms = e.start_ms(), e.end_ms()
+            if e_ms <= s_ms:
+                continue
+            # Split before adding if a long pause occurred
+            if cur and (s_ms - cur[-1][2]) > 450:
+                g = _finalize_word_group(cur, uppercase=uppercase, strip_punct=strip_punct)
+                if g:
+                    groups_out.append(g)
+                cur = []
+            # Preserve multiple tokens if a rare cue has 2 words
+            if len(toks) == 1:
+                cur.append((toks[0], s_ms, e_ms))
+            else:
+                cur.extend(_split_syllable_fallback(toks, s_ms, e_ms))
+            hit_end_punct = bool(_MAJOR_PUNCT_RE.search(cur[-1][0]))
+            if hit_end_punct or len(cur) >= eff_max:
+                g = _finalize_word_group(cur, uppercase=uppercase, strip_punct=strip_punct)
+                if g:
+                    groups_out.append(g)
+                cur = []
+        if cur:
+            g = _finalize_word_group(cur, uppercase=uppercase, strip_punct=strip_punct)
+            if g:
+                groups_out.append(g)
+        return _clamp_non_overlapping_groups(groups_out)
+
+    # 2. Sentence-level SRT input: extract speech envelope & align per entry
+    use_waveform, db, smooth, thresh_db, min_peak_db = _extract_envelope_context(
+        audio_path,
+        audio_sync=audio_sync,
+        max_duration_s=max_duration_s,
+        frame_ms=frame_ms,
+        cancel_check=cancel_check,
+    )
+
+    cap = req_max if req_max > 0 else 14
+    for e in work_entries:
+        if cancel_check and cancel_check():
+            break
+        entry_spans = _align_single_entry_spans(
+            e,
+            use_waveform=use_waveform,
+            db=db,
+            smooth=smooth,
+            thresh_db=thresh_db,
+            min_peak_db=min_peak_db,
+            frame_ms=frame_ms,
+        )
+        for chunk in _split_spans_into_chunks(entry_spans, cap):
+            g = _finalize_word_group(chunk, uppercase=uppercase, strip_punct=strip_punct)
+            if g:
+                groups_out.append(g)
+    return _clamp_non_overlapping_groups(groups_out)
+
+
 def align_entries_to_words(
     entries: list[SubtitleEntry],
     audio_path: Optional[str] = None,
@@ -394,120 +746,29 @@ def align_entries_to_words(
         return _finalize_entries(grouped, uppercase=uppercase, strip_punct=strip_punct)
 
     # 2. Extract speech envelope if audio_sync is enabled
-    rms: list[float] = []
-    db: list[float] = []
-    if audio_sync and audio_path and os.path.exists(audio_path):
-        try:
-            rms, db = extract_speech_envelope(
-                audio_path,
-                max_duration_s=(max_duration_s + 1.0) if max_duration_s else None,
-                frame_ms=frame_ms,
-                cancel_check=cancel_check,
-            )
-        except Exception as exc:
-            _log.warning(
-                "Speech envelope extraction failed for %s; falling back to syllable timing: %s",
-                audio_path,
-                exc,
-            )
-            rms, db = [], []
-
-    use_waveform = bool(rms and db)
-    n_tot = len(db)
-    thresh_db = -40.0
-    min_peak_db = -36.0
-    smooth: list[float] = []
-
-    if use_waveform:
-        noise_floor = _percentile(db, 10)
-        speech_peak = _percentile(db, 95)
-        thresh_db = max(-48.0, min(-28.0, noise_floor + 0.30 * (speech_peak - noise_floor)))
-        min_peak_db = speech_peak - 24.0
-        # 3-frame moving average for stable valley snapping
-        smooth = [
-            sum(rms[max(0, i - 1) : min(n_tot, i + 2)]) / float(min(n_tot, i + 2) - max(0, i - 1))
-            for i in range(n_tot)
-        ]
+    use_waveform, db, smooth, thresh_db, min_peak_db = _extract_envelope_context(
+        audio_path,
+        audio_sync=audio_sync,
+        max_duration_s=max_duration_s,
+        frame_ms=frame_ms,
+        cancel_check=cancel_check,
+    )
 
     raw_spans: list[tuple[str, int, int]] = []
     for e in work_entries:
         if cancel_check and cancel_check():
             break
-        words = tokenize_entry(e.text)
-        if not words:
-            continue
-        s_ms = e.start_ms()
-        e_ms = e.end_ms()
-        if e_ms <= s_ms:
-            continue
-
-        if not use_waveform:
-            raw_spans.extend(_split_syllable_fallback(words, s_ms, e_ms))
-            continue
-
-        f0 = max(0, min(n_tot - 1, s_ms // frame_ms))
-        f1 = max(f0 + 1, min(n_tot, (e_ms + frame_ms - 1) // frame_ms))
-        islands = _find_speech_islands(db[f0:f1], thresh_db, min_peak_db)
-        if not islands:
-            raw_spans.extend(_split_syllable_fallback(words, s_ms, e_ms))
-            continue
-
-        while len(islands) > len(words):
-            best_g = min(range(len(islands) - 1), key=lambda idx: islands[idx + 1][0] - islands[idx][1])
-            islands[best_g] = (islands[best_g][0], islands[best_g + 1][1])
-            del islands[best_g + 1]
-
-        weights = [estimate_word_weight(w) for w in words]
-        groups = _partition_words_dp(words, weights, islands)
-
-        for (ia, ib), w_idxs in zip(islands, groups):
-            if not w_idxs:
-                continue
-            abs_a = f0 + ia
-            abs_b = f0 + ib
-            seg_s = max(s_ms, abs_a * frame_ms - 20)
-            seg_e = min(e_ms, abs_b * frame_ms + 10)
-            if seg_e <= seg_s:
-                seg_e = seg_s + len(w_idxs) * 10
-
-            if len(w_idxs) == 1:
-                raw_spans.append((words[w_idxs[0]], seg_s, seg_e))
-                continue
-
-            sub_w = [weights[idx] for idx in w_idxs]
-            tot_sub = sum(sub_w) or 1.0
-            seg_dur = seg_e - seg_s
-            min_w = min(80, max(1, seg_dur // len(w_idxs)))
-            cuts = [seg_s]
-            acc = 0.0
-            for k in range(len(w_idxs) - 1):
-                acc += sub_w[k]
-                nom = seg_s + seg_dur * (acc / tot_sub)
-                local_dur = seg_dur * (min(sub_w[k], sub_w[k + 1]) / tot_sub)
-                win_ms = min(85.0, max(30.0, 0.35 * local_dur))
-                lo_f = max(abs_a + 1, int((nom - win_ms) / frame_ms))
-                hi_f = min(abs_b - 1, int((nom + win_ms) / frame_ms))
-                if hi_f > lo_f:
-                    win = smooth[lo_f : hi_f + 1]
-                    mx = max(win) + 1e-9
-                    best_f = lo_f
-                    best_sc = 1e9
-                    L = len(win)
-                    for idx_w, val in enumerate(win):
-                        rel = -1.0 + 2.0 * idx_w / max(1, L - 1)
-                        sc = (val / mx) + 0.18 * rel * rel
-                        if sc < best_sc:
-                            best_sc = sc
-                            best_f = lo_f + idx_w
-                    nom = best_f * frame_ms
-                nom = max(cuts[-1] + min_w, min(seg_e - min_w * (len(w_idxs) - 1 - k), nom))
-                cuts.append(int(round(nom)))
-            cuts.append(seg_e)
-
-            for k, idx in enumerate(w_idxs):
-                ws = cuts[k]
-                we = max(ws + 1, cuts[k + 1])
-                raw_spans.append((words[idx], ws, we))
+        raw_spans.extend(
+            _align_single_entry_spans(
+                e,
+                use_waveform=use_waveform,
+                db=db,
+                smooth=smooth,
+                thresh_db=thresh_db,
+                min_peak_db=min_peak_db,
+                frame_ms=frame_ms,
+            )
+        )
 
     # Bridge tiny inter-word gaps (< 80 ms) to eliminate 1-frame flicker
     bridged = list(raw_spans)

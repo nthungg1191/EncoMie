@@ -630,11 +630,30 @@ def draw_rounded_rect_path(w: float, h: float, r: float) -> str:
         
     return " ".join(path)
 
-def color_to_ass(hex_color: str, opacity: float = 1.0) -> str:
-    r = hex_color[1:3]
-    g = hex_color[3:5]
-    b = hex_color[5:7]
-    a = int((1.0 - opacity) * 255)
+_ASS_HEX_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}")
+
+
+def _safe_ass_font_name(font_name: str) -> str:
+    clean = str(font_name or "Arial").replace(",", " ").replace("\r", " ").replace("\n", " ").strip()
+    return clean or "Arial"
+
+
+def color_to_ass(hex_color: str, opacity: float = 1.0, fallback: str = "#FFFFFF") -> str:
+    import math as _math
+    col = str(hex_color or "").strip()
+    if not _ASS_HEX_COLOR_RE.fullmatch(col):
+        col = fallback
+    r = col[1:3].upper()
+    g = col[3:5].upper()
+    b = col[5:7].upper()
+    try:
+        op = float(opacity)
+        if not _math.isfinite(op):
+            op = 1.0
+    except (TypeError, ValueError):
+        op = 1.0
+    op = max(0.0, min(1.0, op))
+    a = int((1.0 - op) * 255)
     return f"&H{a:02X}{b}{g}{r}"
 
 _QFONT_METRICS_LOCK = threading.Lock()
@@ -668,6 +687,117 @@ class _FallbackFontMetrics:
         return int(round(self._px * 1.25))
 
 
+def _ms_to_ass(ms: int) -> str:
+    """Convert milliseconds to ASS timestamp 'H:MM:SS.cc'."""
+    ms = max(0, int(ms))
+    cs = (ms + 5) // 10
+    h = cs // 360000
+    cs %= 360000
+    m = cs // 6000
+    cs %= 6000
+    s = cs // 100
+    c = cs % 100
+    return f"{h}:{m:02d}:{s:02d}.{c:02d}"
+
+
+def _ass_inline_bgr(hex_color: str, fallback: str = "#FFFFFF") -> str:
+    """Convert `#RRGGBB` to inline ASS color `&HBBGGRR&` (for `\\1c`)."""
+    col = str(hex_color or "").strip()
+    if not _ASS_HEX_COLOR_RE.fullmatch(col):
+        col = fallback
+    r = int(col[1:3], 16)
+    g = int(col[3:5], 16)
+    b = int(col[5:7], 16)
+    return f"&H{b:02X}{g:02X}{r:02X}&"
+
+
+def _get_word_caption_mode(style: SubtitleStyle) -> str:
+    """Return active word caption mode: '', 'one_word', 'highlight', or 'accumulate'."""
+    if not getattr(style, "one_word_enabled", False):
+        return ""
+    mode = str(getattr(style, "word_caption_mode", "one_word") or "one_word").strip().lower()
+    return mode if mode in ("one_word", "highlight", "accumulate") else "one_word"
+
+
+def _format_ass_word_line(
+    line_words: list[tuple[int, str]],
+    active_idx: int,
+    *,
+    mode: str,
+    base_bgr: str,
+    hl_bgr: str,
+    dim_unspoken: bool,
+    hl_latest: bool,
+    fixed_pos: bool,
+    for_shadow: bool = False,
+    shadow_opacity: float = 0.8,
+) -> str:
+    """Format a line of `(word_index, word_text)` with channel-safe inline ASS override tags.
+
+    Uses channel-specific `\\1a` / `\\3a` (instead of global `\\alpha`) so shadow
+    alpha (`4a`) and background boxes are never clobbered.
+    """
+    # 0x8C (~140/255 transparent -> 45% opacity) matches Qt preview's 0.45 dim alpha.
+    dim_alpha_hex = "&H8C&"
+    sh_base_a = max(0, min(255, int((1.0 - max(0.0, min(1.0, shadow_opacity))) * 255)))
+    sh_dim_a = max(0, min(255, int((1.0 - max(0.0, min(1.0, shadow_opacity)) * 0.45) * 255)))
+    sh_base_tag = f"&H{sh_base_a:02X}&"
+    sh_dim_tag = f"&H{sh_dim_a:02X}&"
+
+    out_parts: list[str] = []
+    for idx, raw_w in line_words:
+        esc = _ass_escape_text(raw_w)
+        if not esc:
+            continue
+        if mode == "highlight":
+            if idx == active_idx:
+                if for_shadow:
+                    out_parts.append(esc)
+                else:
+                    out_parts.append(f"{{\\1c{hl_bgr}\\1a&H00&\\3a&H00&}}{esc}{{\\1c{base_bgr}}}")
+            elif dim_unspoken and idx > active_idx:
+                if for_shadow:
+                    out_parts.append(f"{{\\1a{sh_dim_tag}}}{esc}{{\\1a{sh_base_tag}}}")
+                else:
+                    out_parts.append(f"{{\\1a{dim_alpha_hex}\\3a{dim_alpha_hex}}}{esc}{{\\1a&H00&\\3a&H00&}}")
+            else:
+                out_parts.append(esc)
+        elif mode == "accumulate":
+            if idx > active_idx:
+                if fixed_pos:
+                    if for_shadow:
+                        out_parts.append(f"{{\\1a&HFF&}}{esc}{{\\1a{sh_base_tag}}}")
+                    else:
+                        out_parts.append(f"{{\\1a&HFF&\\3a&HFF&\\4a&HFF&}}{esc}{{\\1a&H00&\\3a&H00&\\4a&H00&}}")
+            elif idx == active_idx and hl_latest and not for_shadow:
+                out_parts.append(f"{{\\1c{hl_bgr}}}{esc}{{\\1c{base_bgr}}}")
+            else:
+                out_parts.append(esc)
+        else:
+            out_parts.append(esc)
+    return " ".join(out_parts)
+
+
+def _wrap_indexed_words(
+    words: list[tuple[int, str]],
+    fm,
+    max_allowed_w: int,
+) -> list[list[tuple[int, str]]]:
+    """Wrap `(word_index, word_text)` items into lines using `fm.horizontalAdvance`."""
+    wrapped: list[list[tuple[int, str]]] = []
+    curr: list[tuple[int, str]] = []
+    for idx, w in words:
+        test = " ".join([tw for _, tw in curr] + [w])
+        if fm.horizontalAdvance(test) > max_allowed_w and curr:
+            wrapped.append(curr)
+            curr = [(idx, w)]
+        else:
+            curr.append((idx, w))
+    if curr:
+        wrapped.append(curr)
+    return wrapped
+
+
 def convert_srt_to_ass(
     srt_path: str,
     ass_path: str,
@@ -680,7 +810,9 @@ def convert_srt_to_ass(
     from core.srt_service import SrtService
 
     entries = SrtService.parse(srt_path)
-    if entries and getattr(style, "one_word_enabled", False):
+    wbw_mode = _get_word_caption_mode(style)
+    word_groups = None
+    if entries and wbw_mode == "one_word":
         from core.word_aligner import align_entries_to_words
         entries = align_entries_to_words(
             entries,
@@ -690,7 +822,17 @@ def convert_srt_to_ass(
             strip_punct=getattr(style, "one_word_strip_punct", True),
             audio_sync=getattr(style, "one_word_audio_sync", True),
         )
-    if not entries:
+    elif entries and wbw_mode in ("highlight", "accumulate"):
+        from core.word_aligner import align_entries_to_word_groups
+        word_groups = align_entries_to_word_groups(
+            entries,
+            audio_path=audio_path,
+            max_words_per_group=getattr(style, "word_group_max_words", 0),
+            uppercase=getattr(style, "one_word_uppercase", False),
+            strip_punct=getattr(style, "one_word_strip_punct", False),
+            audio_sync=getattr(style, "one_word_audio_sync", True),
+        )
+    if (word_groups is not None and not word_groups) or (word_groups is None and not entries):
         with open(ass_path, "w", encoding="utf-8") as f:
             f.write("")
         return
@@ -734,9 +876,10 @@ def convert_srt_to_ass(
 
     bold_flag = -1 if is_bold else 0
     italic_flag = -1 if is_italic else 0
+    safe_font_name = _safe_ass_font_name(style.font_name)
     ass_font_size = _format_ass_font_size(style.font_size, style.font_name, bold=is_bold, italic=is_italic)
     lines_out.append(
-        f"Style: Default,{style.font_name},{ass_font_size},{text_color},&H000000FF,{stroke_color},{shadow_color_ass},"
+        f"Style: Default,{safe_font_name},{ass_font_size},{text_color},&H000000FF,{stroke_color},{shadow_color_ass},"
         f"{bold_flag},{italic_flag},0,0,100,100,0,0,1,{outline_val},{shadow_val},7,0,0,0,1"
     )
     
@@ -752,7 +895,7 @@ def convert_srt_to_ass(
             f"Style: SubShadow,Arial,8,{shadow_color_ass},&H000000FF,&H00000000,&H00000000,"
             f"0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1"
         )
-        
+
     lines_out.append("")
     lines_out.append("[Events]")
     lines_out.append("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text")
@@ -789,12 +932,138 @@ def convert_srt_to_ass(
             else:
                 fm = _FallbackFontMetrics(px_size, bold=is_bold)
 
+            if word_groups is not None:
+                base_bgr = _ass_inline_bgr(style.font_color, "#FFFFFF")
+                hl_bgr = _ass_inline_bgr(getattr(style, "word_highlight_color", "#FFE600"), "#FFE600")
+                dim_unspoken = bool(getattr(style, "word_dim_unspoken", False))
+                hl_latest = bool(getattr(style, "word_highlight_latest", True))
+                fixed_pos = bool(getattr(style, "word_accumulate_fixed_pos", False))
+
+                def _emit_box_and_pos(w_lines, s_ms_box, e_ms_box, emit_box=True):
+                    plain_lines = [" ".join(w for _, w in ln) for ln in w_lines]
+                    max_lw = max(fm.horizontalAdvance(ln) for ln in plain_lines)
+                    line_h = fm.height()
+                    spacing = int(line_h * 0.15)
+                    n_ln = len(plain_lines)
+                    txt_h = n_ln * line_h + (n_ln - 1) * spacing
+                    txt_w = max_lw
+                    box_w = txt_w + 2 * bg_pad_x
+                    box_h = txt_h + 2 * bg_pad_y
+                    if h_a == 0.0:
+                        bx_l = margin_l
+                    elif h_a == 0.5:
+                        bx_l = int((canvas_w - box_w) / 2)
+                    else:
+                        bx_l = canvas_w - margin_r - box_w
+                    if v_a == 0.0:
+                        by_l = margin_v
+                    elif v_a == 0.5:
+                        by_l = int((canvas_h - box_h) / 2)
+                    else:
+                        by_l = canvas_h - margin_v - box_h
+                    if emit_box:
+                        s_ass_b = _ms_to_ass(s_ms_box)
+                        e_ass_b = _ms_to_ass(e_ms_box)
+                        if style.shadow_enabled and style.bg_enabled and style.shadow_distance > 0:
+                            rad = math.radians(style.shadow_angle)
+                            dx = int(style.shadow_distance * math.cos(rad))
+                            dy = int(style.shadow_distance * math.sin(rad))
+                            path = draw_rounded_rect_path(box_w, box_h, bg_radius)
+                            blur_tag = f"\\blur{style.shadow_blur:.2f}" if style.shadow_blur > 0 else ""
+                            lines_out.append(
+                                f"Dialogue: 0,{s_ass_b},{e_ass_b},SubShadow,,0,0,0,,{{\\pos({bx_l + dx},{by_l + dy}){blur_tag}\\p1}}{path}"
+                            )
+                        if style.bg_enabled:
+                            path = draw_rounded_rect_path(box_w, box_h, bg_radius)
+                            lines_out.append(
+                                f"Dialogue: 1,{s_ass_b},{e_ass_b},SubBG,,0,0,0,,{{\\pos({bx_l},{by_l})\\p1}}{path}"
+                            )
+                    return plain_lines, txt_w, line_h, spacing, bx_l, by_l
+
+                for grp in word_groups:
+                    indexed = [(i, w.text) for i, w in enumerate(grp.words)]
+                    if not indexed:
+                        continue
+                    if wbw_mode == "highlight" or fixed_pos:
+                        w_lines = _wrap_indexed_words(indexed, fm, max_allowed_w)
+                        if not w_lines:
+                            continue
+                        plain_lines, txt_w, line_h, spacing, bx, by = _emit_box_and_pos(
+                            w_lines, grp.start_ms, grp.end_ms, emit_box=True
+                        )
+                        for j, w_span in enumerate(grp.words):
+                            we_ms = grp.end_ms if j == len(grp.words) - 1 else grp.words[j + 1].start_ms
+                            if we_ms <= w_span.start_ms:
+                                continue
+                            ws_ass = _ms_to_ass(w_span.start_ms)
+                            we_ass = _ms_to_ass(we_ms)
+                            for li, (w_ln, p_ln) in enumerate(zip(w_lines, plain_lines)):
+                                line_w = fm.horizontalAdvance(p_ln)
+                                if h_a == 0.0:
+                                    lx = bx + bg_pad_x
+                                elif h_a == 0.5:
+                                    lx = bx + bg_pad_x + int((txt_w - line_w) / 2)
+                                else:
+                                    lx = bx + bg_pad_x + (txt_w - line_w)
+                                ly = by + bg_pad_y + li * (line_h + spacing)
+
+                                fmt_line = _format_ass_word_line(
+                                    w_ln,
+                                    j,
+                                    mode=wbw_mode,
+                                    base_bgr=base_bgr,
+                                    hl_bgr=hl_bgr,
+                                    dim_unspoken=dim_unspoken,
+                                    hl_latest=hl_latest,
+                                    fixed_pos=fixed_pos,
+                                )
+                                lines_out.append(
+                                    f"Dialogue: 3,{ws_ass},{we_ass},Default,,0,0,0,,{{\\pos({lx},{ly})}}{fmt_line}"
+                                )
+                    else:
+                        for j, w_span in enumerate(grp.words):
+                            sub_indexed = indexed[: j + 1]
+                            w_lines = _wrap_indexed_words(sub_indexed, fm, max_allowed_w)
+                            if not w_lines:
+                                continue
+                            we_ms = grp.end_ms if j == len(grp.words) - 1 else grp.words[j + 1].start_ms
+                            if we_ms <= w_span.start_ms:
+                                continue
+                            plain_lines, txt_w, line_h, spacing, bx, by = _emit_box_and_pos(
+                                w_lines, w_span.start_ms, we_ms, emit_box=True
+                            )
+                            ws_ass = _ms_to_ass(w_span.start_ms)
+                            we_ass = _ms_to_ass(we_ms)
+                            for li, (w_ln, p_ln) in enumerate(zip(w_lines, plain_lines)):
+                                line_w = fm.horizontalAdvance(p_ln)
+                                if h_a == 0.0:
+                                    lx = bx + bg_pad_x
+                                elif h_a == 0.5:
+                                    lx = bx + bg_pad_x + int((txt_w - line_w) / 2)
+                                else:
+                                    lx = bx + bg_pad_x + (txt_w - line_w)
+                                ly = by + bg_pad_y + li * (line_h + spacing)
+                                fmt_line = _format_ass_word_line(
+                                    w_ln,
+                                    j,
+                                    mode="accumulate",
+                                    base_bgr=base_bgr,
+                                    hl_bgr=hl_bgr,
+                                    dim_unspoken=False,
+                                    hl_latest=hl_latest,
+                                    fixed_pos=False,
+                                )
+                                lines_out.append(
+                                    f"Dialogue: 3,{ws_ass},{we_ass},Default,,0,0,0,,{{\\pos({lx},{ly})}}{fmt_line}"
+                                )
+                entries = []
+
             for entry in entries:
                 start_ms = entry.start_ms()
                 end_ms = entry.end_ms()
                 start_ass = srt_time_to_ass(entry.start_time)
                 end_ass = srt_time_to_ass(entry.end_time)
-                raw_text = entry.text
+                raw_text = entry.text.replace("\r\n", "\n").replace("\r", "\n")
 
                 wrapped_lines = []
                 raw_lines = raw_text.split("\n")
@@ -901,8 +1170,9 @@ def convert_srt_to_ass(
                         lx = bx + bg_pad_x + (txt_w - line_w)
 
                     ly = by + bg_pad_y + i * (line_h + spacing)
+                    esc_line = _ass_escape_text(line)
                     lines_out.append(
-                        f"Dialogue: 2,{start_ass},{end_ass},Default,,0,0,0,,{{\\pos({lx},{ly})}}{line}"
+                        f"Dialogue: 2,{start_ass},{end_ass},Default,,0,0,0,,{{\\pos({lx},{ly})}}{esc_line}"
                     )
         finally:
             fm = None
@@ -1251,7 +1521,7 @@ def _format_ass_font_size(
 def _ass_escape_text(text: str) -> str:
     """Escape a plain subtitle line for use in an ASS Dialogue Text field."""
     text = text.replace("\\", "").replace("{", r"\{").replace("}", r"\}")
-    return text.replace("\r\n", "\n").replace("\n", r"\N")
+    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", r"\N")
 
 
 _SHADOW_LEFT_ALIGN = {1, 4, 7}
@@ -1314,7 +1584,9 @@ def convert_srt_to_ass_simple(
     from core.srt_service import SrtService
 
     entries = SrtService.parse(srt_path)
-    if entries and getattr(style, "one_word_enabled", False):
+    wbw_mode = _get_word_caption_mode(style)
+    word_groups = None
+    if entries and wbw_mode == "one_word":
         from core.word_aligner import align_entries_to_words
         entries = align_entries_to_words(
             entries,
@@ -1322,6 +1594,16 @@ def convert_srt_to_ass_simple(
             max_words=getattr(style, "one_word_max_words", 1),
             uppercase=getattr(style, "one_word_uppercase", True),
             strip_punct=getattr(style, "one_word_strip_punct", True),
+            audio_sync=getattr(style, "one_word_audio_sync", True),
+        )
+    elif entries and wbw_mode in ("highlight", "accumulate"):
+        from core.word_aligner import align_entries_to_word_groups
+        word_groups = align_entries_to_word_groups(
+            entries,
+            audio_path=audio_path,
+            max_words_per_group=getattr(style, "word_group_max_words", 0),
+            uppercase=getattr(style, "one_word_uppercase", False),
+            strip_punct=getattr(style, "one_word_strip_punct", False),
             audio_sync=getattr(style, "one_word_audio_sync", True),
         )
 
@@ -1356,6 +1638,7 @@ def convert_srt_to_ass_simple(
     is_italic = bool(getattr(style, "font_italic", False))
     bold_flag = -1 if is_bold else 0
     italic_flag = -1 if is_italic else 0
+    safe_font_name = _safe_ass_font_name(style.font_name)
     ass_font_size = _format_ass_font_size(style.font_size, style.font_name, bold=is_bold, italic=is_italic)
     lines = [
         "[Script Info]",
@@ -1369,7 +1652,7 @@ def convert_srt_to_ass_simple(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Default,{style.font_name},{ass_font_size},{primary},&H000000FF,{outline_col},{back_col},"
+        f"Style: Default,{safe_font_name},{ass_font_size},{primary},&H000000FF,{outline_col},{back_col},"
         f"{bold_flag},{italic_flag},0,0,100,100,0,0,{border_style},{outline_w},{shadow_val},{alignment},"
         f"{margin_l},{margin_r},{margin_v},1",
     ]
@@ -1382,7 +1665,7 @@ def convert_srt_to_ass_simple(
         dy = style.shadow_distance * math.sin(rad)
         sh_l, sh_r, sh_v = _shadow_layer_margins(alignment, margin_l, margin_r, margin_v, dx, dy)
         lines.append(
-            f"Style: ShadowFX,{style.font_name},{ass_font_size},{shadow_col},&H000000FF,&H00000000,&H00000000,"
+            f"Style: ShadowFX,{safe_font_name},{ass_font_size},{shadow_col},&H000000FF,&H00000000,&H00000000,"
             f"{bold_flag},{italic_flag},0,0,100,100,0,0,1,0,0,{alignment},{sh_l},{sh_r},{sh_v},1"
         )
         if style.shadow_blur > 0:
@@ -1390,17 +1673,64 @@ def convert_srt_to_ass_simple(
 
     lines += ["", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
 
-    for e in entries:
-        text = _ass_escape_text(e.text)
-        if not text:
-            continue
-        start_ass, end_ass = srt_time_to_ass(e.start_time), srt_time_to_ass(e.end_time)
-        if use_shadow_layer:
-            # Layer 0 draws first (underneath); Default below is bumped to Layer 1.
-            lines.append(f"Dialogue: 0,{start_ass},{end_ass},ShadowFX,,0,0,0,,{blur_tag}{text}")
-            lines.append(f"Dialogue: 1,{start_ass},{end_ass},Default,,0,0,0,,{text}")
-        else:
-            lines.append(f"Dialogue: 0,{start_ass},{end_ass},Default,,0,0,0,,{text}")
+    if word_groups is not None:
+        base_bgr = _ass_inline_bgr(style.font_color, "#FFFFFF")
+        hl_bgr = _ass_inline_bgr(getattr(style, "word_highlight_color", "#FFE600"), "#FFE600")
+        dim_unspoken = bool(getattr(style, "word_dim_unspoken", False))
+        hl_latest = bool(getattr(style, "word_highlight_latest", True))
+        fixed_pos = bool(getattr(style, "word_accumulate_fixed_pos", False))
+        for grp in word_groups:
+            indexed = [(i, w.text) for i, w in enumerate(grp.words)]
+            if not indexed:
+                continue
+            for j, w_span in enumerate(grp.words):
+                we_ms = grp.end_ms if j == len(grp.words) - 1 else grp.words[j + 1].start_ms
+                if we_ms <= w_span.start_ms:
+                    continue
+                ws_ass = _ms_to_ass(w_span.start_ms)
+                we_ass = _ms_to_ass(we_ms)
+                sub_words = indexed if (wbw_mode == "highlight" or fixed_pos) else indexed[: j + 1]
+                text = _format_ass_word_line(
+                    sub_words,
+                    j,
+                    mode=wbw_mode,
+                    base_bgr=base_bgr,
+                    hl_bgr=hl_bgr,
+                    dim_unspoken=dim_unspoken,
+                    hl_latest=hl_latest,
+                    fixed_pos=fixed_pos,
+                )
+                if not text:
+                    continue
+                if use_shadow_layer:
+                    sh_text = _format_ass_word_line(
+                        sub_words,
+                        j,
+                        mode=wbw_mode,
+                        base_bgr=base_bgr,
+                        hl_bgr=hl_bgr,
+                        dim_unspoken=dim_unspoken,
+                        hl_latest=hl_latest,
+                        fixed_pos=fixed_pos,
+                        for_shadow=True,
+                        shadow_opacity=float(getattr(style, "shadow_opacity", 0.8)),
+                    )
+                    lines.append(f"Dialogue: 0,{ws_ass},{we_ass},ShadowFX,,0,0,0,,{blur_tag}{sh_text}")
+                    lines.append(f"Dialogue: 1,{ws_ass},{we_ass},Default,,0,0,0,,{text}")
+                else:
+                    lines.append(f"Dialogue: 0,{ws_ass},{we_ass},Default,,0,0,0,,{text}")
+    else:
+        for e in entries:
+            text = _ass_escape_text(e.text)
+            if not text:
+                continue
+            start_ass, end_ass = srt_time_to_ass(e.start_time), srt_time_to_ass(e.end_time)
+            if use_shadow_layer:
+                # Layer 0 draws first (underneath); Default below is bumped to Layer 1.
+                lines.append(f"Dialogue: 0,{start_ass},{end_ass},ShadowFX,,0,0,0,,{blur_tag}{text}")
+                lines.append(f"Dialogue: 1,{start_ass},{end_ass},Default,,0,0,0,,{text}")
+            else:
+                lines.append(f"Dialogue: 0,{start_ass},{end_ass},Default,,0,0,0,,{text}")
 
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
@@ -2013,16 +2343,21 @@ def render_pair(
                 config.subtitle_style
                 and getattr(config.subtitle_style, "one_word_enabled", False)
             )
+            _wbw_mode = _get_word_caption_mode(config.subtitle_style) if config.subtitle_style else ""
+            _use_word_vector_ass = bool(
+                _wbw_mode in ("highlight", "accumulate")
+                and getattr(config.subtitle_style, "bg_enabled", False)
+            )
             if _use_rounded_ass or _use_one_word:
                 if _use_one_word:
-                    _progress(10, f"[{pair.index}] Đang đồng bộ phụ đề từng từ theo sóng âm...")
+                    _progress(10, f"[{pair.index}] Đang đồng bộ phụ đề theo từ với sóng âm...")
                 temp_srt_path = str(temp_dir / f"temp_{safe_idx}.ass")
                 try:
                     try:
                         _rw, _rh = (int(x) for x in str(config.resolution).split("x", 1))
                     except Exception:
                         _rw, _rh = SUB_REF_W, SUB_REF_H
-                    if _use_rounded_ass:
+                    if _use_rounded_ass or _use_word_vector_ass:
                         convert_srt_to_ass(
                             pair.srt_path,
                             temp_srt_path,
