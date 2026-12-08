@@ -42,9 +42,9 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox,
     QPushButton, QFrame, QSizePolicy,
-    QLineEdit, QSlider, QDialog, QScrollArea, QLayout,
+    QLineEdit, QSlider, QDialog, QScrollArea, QLayout, QButtonGroup,
 )
-from PyQt6.QtCore import Qt, QRect, QSize, pyqtSignal, QPoint
+from PyQt6.QtCore import Qt, QRect, QRectF, QSize, pyqtSignal, QPoint
 from PyQt6.QtGui import (
     QPainter, QColor, QFont, QPen, QBrush,
     QPainterPath, QImage, QPixmap,
@@ -315,6 +315,122 @@ class SubtitlePreviewWidget(QWidget):
             p.drawPath(path)
         p.restore()
 
+    def _draw_word_styled_lines(
+        self,
+        p: QPainter,
+        word_lines: list[list[tuple[int, str]]],
+        active_idx: int,
+        mode: str,
+        x: float,
+        y: float,
+        txt_w: float,
+        h_anchor: float,
+        style: SubtitleStylePreset,
+        fm,
+    ):
+        """Draw word-level styled lines for `highlight` and `accumulate` modes."""
+        font = QFont(style.font_name)
+        px_size = max(6, int(style.font_size))
+        font.setPixelSize(px_size)
+        font.setBold(bool(getattr(style, "font_bold", False)))
+        font.setItalic(bool(getattr(style, "font_italic", False)))
+        p.setFont(font)
+
+        line_h = fm.height()
+        spacing = int(line_h * 0.15)
+        ascent = fm.ascent()
+
+        base_col = QColor(style.font_color)
+        hl_col = QColor(getattr(style, "word_highlight_color", "#FFE600"))
+        if not hl_col.isValid():
+            hl_col = QColor("#FFE600")
+        dim_unspoken = mode == "highlight" and bool(getattr(style, "word_dim_unspoken", False))
+        hl_latest = mode == "accumulate" and bool(getattr(style, "word_highlight_latest", True))
+
+        # Precompute word positions (wx, top_y, baseline_y, ww, w_idx, w_txt)
+        positioned: list[tuple[float, float, float, float, int, str]] = []
+        for li, w_ln in enumerate(word_lines):
+            plain = " ".join(wt for _, wt in w_ln)
+            line_w = fm.horizontalAdvance(plain)
+            if h_anchor == 0.0:
+                lx = x
+            elif h_anchor == 0.5:
+                lx = x + (txt_w - line_w) / 2.0
+            else:
+                lx = x + (txt_w - line_w)
+            top_y = y - ascent + li * (line_h + spacing)
+            base_y = y + li * (line_h + spacing)
+            prefix: list[str] = []
+            for w_idx, w_txt in w_ln:
+                pre_str = (" ".join(prefix) + " ") if prefix else ""
+                wx = lx + fm.horizontalAdvance(pre_str)
+                ww = fm.horizontalAdvance(w_txt)
+                positioned.append((wx, top_y, base_y, ww, w_idx, w_txt))
+                prefix.append(w_txt)
+
+        def _word_alpha(w_idx: int) -> float:
+            if mode == "accumulate" and w_idx > active_idx:
+                return 0.0
+            if dim_unspoken and w_idx > active_idx:
+                return 0.45
+            return 1.0
+
+        # 1. Text Shadow (when shadow is on and bg box is off)
+        if style.shadow_enabled and not style.bg_enabled:
+            rad = math.radians(style.shadow_angle)
+            dx = style.shadow_distance * math.cos(rad)
+            dy = style.shadow_distance * math.sin(rad)
+            p.save()
+            p.setPen(Qt.PenStyle.NoPen)
+            for wx, _ty, base_y, _ww, w_idx, w_txt in positioned:
+                a = _word_alpha(w_idx)
+                if a <= 0.0:
+                    continue
+                sh = QColor(style.shadow_color)
+                sh.setAlphaF(style.shadow_opacity * a)
+                p.setBrush(sh)
+                path = QPainterPath()
+                path.addText(wx + dx, base_y + dy, font, w_txt)
+                p.drawPath(path)
+            p.restore()
+
+        # 2. Stroke / Outline
+        if style.stroke_enabled and style.stroke_width > 0:
+            p.save()
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for wx, _ty, base_y, _ww, w_idx, w_txt in positioned:
+                a = _word_alpha(w_idx)
+                if a <= 0.0:
+                    continue
+                sc = QColor(style.stroke_color)
+                sc.setAlphaF(a)
+                pen_stroke = QPen(sc)
+                pen_stroke.setWidthF(style.stroke_width * 2)
+                pen_stroke.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                p.setPen(pen_stroke)
+                path = QPainterPath()
+                path.addText(wx, base_y, font, w_txt)
+                p.drawPath(path)
+            p.restore()
+
+        # 3. Fill
+        p.save()
+        p.setPen(Qt.PenStyle.NoPen)
+        for wx, _ty, base_y, _ww, w_idx, w_txt in positioned:
+            a = _word_alpha(w_idx)
+            if a <= 0.0:
+                continue
+            is_hl = (mode == "highlight" and w_idx == active_idx) or (
+                mode == "accumulate" and w_idx == active_idx and hl_latest
+            )
+            fc = QColor(hl_col if is_hl else base_col)
+            fc.setAlphaF(a)
+            p.setBrush(fc)
+            path = QPainterPath()
+            path.addText(wx, base_y, font, w_txt)
+            p.drawPath(path)
+        p.restore()
+
     # ------------------------------------------------------------------
     # Shared paint pipeline
     # ------------------------------------------------------------------
@@ -348,10 +464,28 @@ class SubtitlePreviewWidget(QWidget):
         p.setFont(font)
         fm = p.fontMetrics()
 
-        # Show live playback override text if playing 60s preview;
-        # otherwise show first SRT entry (or formatted first N words in One-Word mode).
+        # Show live playback override cue/text if playing 60s preview;
+        # otherwise show first SRT entry (formatted according to Word-by-Word mode).
+        override_cue = getattr(self, "_override_cue", None)
         override_text = getattr(self, "_override_text", None)
-        if override_text is not None:
+        wbw_render_words: list[tuple[int, str]] | None = None
+        wbw_active_idx: int = 0
+        wbw_render_mode: str = ""
+        raw_text = ""
+
+        if override_cue is not None:
+            words_list = override_cue.get("words") or []
+            if not words_list:
+                p.restore()
+                return
+            wbw_render_mode = str(override_cue.get("mode") or "highlight")
+            wbw_active_idx = max(0, min(len(words_list) - 1, int(override_cue.get("active_idx", 0))))
+            fixed_pos = bool(getattr(style, "word_accumulate_fixed_pos", False))
+            if wbw_render_mode == "accumulate" and not fixed_pos:
+                wbw_render_words = [(i, w) for i, w in enumerate(words_list[: wbw_active_idx + 1])]
+            else:
+                wbw_render_words = [(i, w) for i, w in enumerate(words_list)]
+        elif override_text is not None:
             raw_text = override_text
             if not raw_text:
                 p.restore()
@@ -363,21 +497,63 @@ class SubtitlePreviewWidget(QWidget):
                 raw_text = self._sample_text
             if getattr(style, "one_word_enabled", False):
                 from core.word_aligner import format_caption_text, tokenize_entry
+                mode = str(getattr(style, "word_caption_mode", "one_word") or "one_word")
                 toks = tokenize_entry(raw_text)
-                max_w = max(1, min(3, int(getattr(style, "one_word_max_words", 1))))
-                sample_chunk = " ".join(toks[:max_w]) if toks else raw_text
-                raw_text = format_caption_text(
-                    sample_chunk,
-                    uppercase=bool(getattr(style, "one_word_uppercase", True)),
-                    strip_punct=bool(getattr(style, "one_word_strip_punct", True)),
-                )
-                if not raw_text:
-                    p.restore()
-                    return
+                if mode in ("highlight", "accumulate") and toks:
+                    gmax = int(getattr(style, "word_group_max_words", 0) or 0)
+                    cap = gmax if gmax > 0 else 14
+                    # If SRT is word-level (1 word/entry), join first several entries so static preview shows a phrase
+                    if len(toks) == 1 and len(self._entries) > 1:
+                        joined_toks: list[str] = []
+                        for ent in self._entries[: max(cap, 6)]:
+                            joined_toks.extend(tokenize_entry(ent.text))
+                            if len(joined_toks) >= cap:
+                                break
+                        toks = joined_toks
+                    sample_toks = toks[:cap]
+                    upper = bool(getattr(style, "one_word_uppercase", False))
+                    strip = bool(getattr(style, "one_word_strip_punct", False))
+                    fmt_toks = [
+                        ft for ft in (
+                            format_caption_text(t, uppercase=upper, strip_punct=strip)
+                            for t in sample_toks
+                        )
+                        if ft
+                    ]
+                    if not fmt_toks:
+                        p.restore()
+                        return
+                    wbw_render_mode = mode
+                    if mode == "highlight":
+                        wbw_active_idx = min(1, len(fmt_toks) - 1)
+                        wbw_render_words = [(i, w) for i, w in enumerate(fmt_toks)]
+                    else:
+                        wbw_active_idx = max(0, (len(fmt_toks) * 2) // 3 - 1)
+                        if bool(getattr(style, "word_accumulate_fixed_pos", False)):
+                            wbw_render_words = [(i, w) for i, w in enumerate(fmt_toks)]
+                        else:
+                            wbw_render_words = [(i, w) for i, w in enumerate(fmt_toks[: wbw_active_idx + 1])]
+                else:
+                    max_w = max(1, min(3, int(getattr(style, "one_word_max_words", 1))))
+                    sample_chunk = " ".join(toks[:max_w]) if toks else raw_text
+                    raw_text = format_caption_text(
+                        sample_chunk,
+                        uppercase=bool(getattr(style, "one_word_uppercase", True)),
+                        strip_punct=bool(getattr(style, "one_word_strip_punct", True)),
+                    )
+                    if not raw_text:
+                        p.restore()
+                        return
 
         # Compute max text width allowed inside the logical video canvas
         max_allowed_w = max(20, int(ref_w) - margin_l - margin_r - 2 * style.bg_padding_x)
-        lines = self._wrap_line_text(raw_text, fm, max_allowed_w)
+        word_lines_wrapped: list[list[tuple[int, str]]] | None = None
+        if wbw_render_words is not None:
+            from core.video_processor import _wrap_indexed_words
+            word_lines_wrapped = _wrap_indexed_words(wbw_render_words, fm, max_allowed_w)
+            lines = [" ".join(wt for _, wt in ln) for ln in word_lines_wrapped]
+        else:
+            lines = self._wrap_line_text(raw_text, fm, max_allowed_w)
 
         max_lw = max(fm.horizontalAdvance(ln) for ln in lines) if lines else 0
         line_h = fm.height()
@@ -425,7 +601,13 @@ class SubtitlePreviewWidget(QWidget):
         # 3. Text Overlay
         txt_x = float(inner_rect.x() + style.bg_padding_x)
         txt_y = float(inner_rect.y() + style.bg_padding_y + fm.ascent())
-        self._draw_text_with_stroke(p, lines, txt_x, txt_y, txt_w, h_a, style, fm)
+        if word_lines_wrapped is not None:
+            self._draw_word_styled_lines(
+                p, word_lines_wrapped, wbw_active_idx, wbw_render_mode,
+                txt_x, txt_y, txt_w, h_a, style, fm,
+            )
+        else:
+            self._draw_text_with_stroke(p, lines, txt_x, txt_y, txt_w, h_a, style, fm)
         p.restore()
 
     # ------------------------------------------------------------------
@@ -499,6 +681,7 @@ class LiveFramePreview(SubtitlePreviewWidget):
         self._is_crop_mode = False
         self._show_guides = True
         self._override_text: str | None = None
+        self._override_cue: dict | None = None
         self._active_drag = None
         self._resize_handle = None
         self._crop_handle = None
@@ -624,8 +807,18 @@ class LiveFramePreview(SubtitlePreviewWidget):
     def set_override_text(self, text: str | None):
         """Override displayed subtitle text during real-time 60s preview playback.
         Pass None to return to normal static preview; pass '' during speech pauses."""
-        if self._override_text != text:
+        if self._override_text != text or self._override_cue is not None:
+            self._override_cue = None
             self._override_text = text
+            self.update()
+
+    def set_override_cue(self, cue: dict | None):
+        """Override displayed subtitle with a structured word-level cue
+        (`{'words': list[str], 'active_idx': int, 'mode': 'highlight'|'accumulate'}`
+        or `{}` for pause, or `None` to return to normal static preview)."""
+        if self._override_cue != cue or (cue is not None and self._override_text is not None):
+            self._override_text = None
+            self._override_cue = cue
             self.update()
 
     def _get_layer_rect(self, index: int, vx: int, vy: int, vw: int, vh: int) -> QRect:
@@ -1260,8 +1453,6 @@ class LiveFramePreview(SubtitlePreviewWidget):
                     if self._bg_blur_cache and self._bg_blur_cache[0] == ck:
                         return self._bg_blur_cache[1]
                     from ui.layer_canvas_utils import apply_blur
-                    bg_img = apply_blur(bg_img, eff_sigma)
-                    self._bg_blur_cache = (ck, bg_img)
                     blurred = apply_blur(img_in, eff_sigma)
                     self._bg_blur_cache = (ck, blurred)
                     return blurred
@@ -1465,6 +1656,7 @@ class SubtitleStyleEditor(QWidget):
         self._presets = {}  # user-saved presets
         self._one_word_locked = True  # unlocked when Pro license is confirmed
         self._pending_one_word_enabled = False
+        self._last_word_mode = "one_word"
         self._loading = False
         self._build_ui()
 
@@ -1477,6 +1669,7 @@ class SubtitleStyleEditor(QWidget):
             self._sw_one_word.setChecked(False)
             self._sw_one_word.setEnabled(False)
             self._btn_one_word_preset.setEnabled(False)
+            self._one_word_body.setEnabled(False)
             self._one_word_body.setVisible(False)
             self._lbl_ow_badge.setText("PRO")
             self._lbl_ow_badge.setStyleSheet(
@@ -1484,10 +1677,11 @@ class SubtitleStyleEditor(QWidget):
                 "border: 1px solid #5a4224; border-radius: 3px; padding: 1px 6px;"
             )
             self._lbl_ow_badge.setVisible(True)
-            self._sec_one_word.setToolTip("One-Word Caption chỉ có ở gói Pro")
+            self._sec_one_word.setToolTip("Phụ đề theo từ chỉ có ở gói Pro")
         else:
             self._sw_one_word.setEnabled(True)
             self._btn_one_word_preset.setEnabled(True)
+            self._one_word_body.setEnabled(True)
             self._sec_one_word.setToolTip("")
             if self._pending_one_word_enabled:
                 self._pending_one_word_enabled = False
@@ -1497,11 +1691,53 @@ class SubtitleStyleEditor(QWidget):
                 return
             self._sync_one_word_ui()
 
+    def _current_word_mode(self) -> str:
+        if hasattr(self, "_btn_mode_highlight") and self._btn_mode_highlight.isChecked():
+            return "highlight"
+        if hasattr(self, "_btn_mode_accumulate") and self._btn_mode_accumulate.isChecked():
+            return "accumulate"
+        return "one_word"
+
+    def _set_word_mode_button(self, mode: str):
+        m = mode if mode in ("one_word", "highlight", "accumulate") else "one_word"
+        self._last_word_mode = m
+        if hasattr(self, "_btn_mode_one_word"):
+            self._btn_mode_one_word.setChecked(m == "one_word")
+            self._btn_mode_highlight.setChecked(m == "highlight")
+            self._btn_mode_accumulate.setChecked(m == "accumulate")
+
+    def _on_word_mode_changed(self, mode: str):
+        if self._loading:
+            return
+        prev = getattr(self, "_last_word_mode", "one_word")
+        if mode == prev:
+            return
+        self._last_word_mode = mode
+        self._loading = True
+        try:
+            # Only apply default case/punct tweaks when crossing between One-Word and sentence modes
+            if mode == "one_word" and prev != "one_word":
+                self._chk_one_word_upper.setChecked(True)
+                self._chk_one_word_strip.setChecked(True)
+            elif mode != "one_word" and prev == "one_word":
+                self._chk_one_word_upper.setChecked(False)
+                self._chk_one_word_strip.setChecked(False)
+            self._sync_one_word_ui()
+        finally:
+            self._loading = False
+        self._on_changed()
+
     def _sync_one_word_ui(self):
         if not hasattr(self, "_one_word_body"):
             return
         active = self._sw_one_word.isChecked() and not self._one_word_locked
         self._one_word_body.setVisible(active)
+        if active and hasattr(self, "_ow_mode_container"):
+            mode = self._current_word_mode()
+            self._ow_mode_container.setVisible(mode == "one_word")
+            self._wbw_group_container.setVisible(mode in ("highlight", "accumulate"))
+            self._wbw_highlight_opts.setVisible(mode == "highlight")
+            self._wbw_accumulate_opts.setVisible(mode == "accumulate")
         if not self._one_word_locked:
             if active:
                 self._lbl_ow_badge.setText("BẬT")
@@ -1512,6 +1748,23 @@ class SubtitleStyleEditor(QWidget):
                 self._lbl_ow_badge.setVisible(True)
             else:
                 self._lbl_ow_badge.setVisible(False)
+
+    def _apply_wbw_quick_preset(self, preset_key: str):
+        """1-click apply a curated Highlight or Accumulate visual preset."""
+        if self._one_word_locked:
+            return
+        from core.style_preset_service import DEFAULT_PRESETS
+        name_map = {
+            "hormozi": "Highlight Hormozi (Pro)",
+            "orange_dim": "Highlight Cam Dim (Pro)",
+            "horror_mint": "Highlight Kinh Di Mint (Pro)",
+            "story_acc": "Hien Dan Ke Chuyen (Pro)",
+            "horror_acc": "Hien Dan Kinh Di (Pro)",
+        }
+        target_name = name_map.get(preset_key)
+        match = next((p for p in DEFAULT_PRESETS if p.name == target_name), None)
+        if match is not None:
+            self.load_from_style(match)
 
     def _apply_one_word_impact_style(self):
         """1-click apply the Reddit-style One-Word Impact visual preset."""
@@ -1533,6 +1786,7 @@ class SubtitleStyleEditor(QWidget):
             self._sw_shadow.setChecked(False)
             self._set_alignment_button(5)
             self._spn_margin_v.setValue(40)
+            self._set_word_mode_button("one_word")
             self._sw_one_word.setChecked(True)
             self._sync_one_word_ui()
         finally:
@@ -1581,6 +1835,14 @@ class SubtitleStyleEditor(QWidget):
             one_word_uppercase=self._chk_one_word_upper.isChecked() if hasattr(self, "_chk_one_word_upper") else True,
             one_word_strip_punct=self._chk_one_word_strip.isChecked() if hasattr(self, "_chk_one_word_strip") else True,
             one_word_audio_sync=self._chk_one_word_sync.isChecked() if hasattr(self, "_chk_one_word_sync") else True,
+            word_caption_mode=self._current_word_mode(),
+            word_group_max_words=int(self._cmb_word_group_max.currentData() or 0) if hasattr(self, "_cmb_word_group_max") else 0,
+            word_highlight_color=self._btn_word_hl_color.color() if hasattr(self, "_btn_word_hl_color") else "#FFE600",
+            word_highlight_bg_enabled=False,
+            word_highlight_bg_color="#E5993E",
+            word_dim_unspoken=self._chk_word_dim.isChecked() if hasattr(self, "_chk_word_dim") else False,
+            word_highlight_latest=self._chk_word_hl_latest.isChecked() if hasattr(self, "_chk_word_hl_latest") else True,
+            word_accumulate_fixed_pos=self._chk_word_fixed_pos.isChecked() if hasattr(self, "_chk_word_fixed_pos") else False,
         )
 
     def set_frame(self, frame: QImage | QPixmap | None):
@@ -1636,6 +1898,19 @@ class SubtitleStyleEditor(QWidget):
                 self._chk_one_word_upper.setChecked(bool(getattr(style, "one_word_uppercase", True)))
                 self._chk_one_word_strip.setChecked(bool(getattr(style, "one_word_strip_punct", True)))
                 self._chk_one_word_sync.setChecked(bool(getattr(style, "one_word_audio_sync", True)))
+                self._set_word_mode_button(str(getattr(style, "word_caption_mode", "one_word") or "one_word"))
+                if hasattr(self, "_cmb_word_group_max"):
+                    gmax = int(getattr(style, "word_group_max_words", 0) or 0)
+                    g_idx = self._cmb_word_group_max.findData(gmax)
+                    self._cmb_word_group_max.setCurrentIndex(g_idx if g_idx >= 0 else 0)
+                if hasattr(self, "_btn_word_hl_color"):
+                    self._btn_word_hl_color.set_color(str(getattr(style, "word_highlight_color", "#FFE600") or "#FFE600"))
+                if hasattr(self, "_chk_word_dim"):
+                    self._chk_word_dim.setChecked(bool(getattr(style, "word_dim_unspoken", False)))
+                if hasattr(self, "_chk_word_hl_latest"):
+                    self._chk_word_hl_latest.setChecked(bool(getattr(style, "word_highlight_latest", True)))
+                if hasattr(self, "_chk_word_fixed_pos"):
+                    self._chk_word_fixed_pos.setChecked(bool(getattr(style, "word_accumulate_fixed_pos", False)))
                 self._sync_one_word_ui()
         finally:
             self._loading = False
@@ -1776,8 +2051,8 @@ class SubtitleStyleEditor(QWidget):
         hdr = QHBoxLayout()
         hdr.setContentsMargins(0, 0, 0, 0)
         hdr.setSpacing(6)
-        lbl_title = QLabel("One-Word Caption")
-        lbl_title.setToolTip("One-Word Caption (hiển thị từng từ khớp giọng đọc)")
+        lbl_title = QLabel("Phụ đề theo từ")
+        lbl_title.setToolTip("Phụ đề theo từ: Từng từ (One-Word), Highlight từng từ trên câu, hoặc Hiện dần từng từ khớp giọng đọc")
         lbl_title.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         lbl_title.setStyleSheet(
             f"font-size: 11px; font-weight: 600; color: {C_TEXT}; border: none; background: transparent;"
@@ -1794,7 +2069,7 @@ class SubtitleStyleEditor(QWidget):
         hdr.addStretch(1)
 
         self._sw_one_word = ToggleSwitch(False)
-        self._sw_one_word.setAccessibleName("Bật hoặc tắt One-Word Caption")
+        self._sw_one_word.setAccessibleName("Bật hoặc tắt Phụ đề theo từ")
         self._sw_one_word.toggled.connect(lambda _on: (self._sync_one_word_ui(), self._on_changed()))
         hdr.addWidget(self._sw_one_word)
         lay.addLayout(hdr)
@@ -1806,8 +2081,43 @@ class SubtitleStyleEditor(QWidget):
         body_lay.setContentsMargins(0, 2, 0, 0)
         body_lay.setSpacing(6)
 
-        # Row 1: Words per cue + 1-click Impact style button
-        row1 = QHBoxLayout()
+        # Row 0: 3-mode selector (Từng từ | Highlight câu | Hiện dần từ)
+        mode_bar = QFrame()
+        mode_bar.setStyleSheet(
+            f"QFrame {{ background: {C_ELEVATED_BG}; border: 1px solid {C_BORDER}; border-radius: 4px; }}"
+        )
+        mode_lay = QHBoxLayout(mode_bar)
+        mode_lay.setContentsMargins(2, 2, 2, 2)
+        mode_lay.setSpacing(2)
+        self._word_mode_group = QButtonGroup(self)
+        self._word_mode_group.setExclusive(True)
+        _mode_btn_qss = (
+            "QPushButton { font-size: 10px; font-weight: 600; border: none; border-radius: 3px;"
+            f" background: transparent; color: {C_TEXT_MUTED}; padding: 3px 4px; }}"
+            f"QPushButton:hover {{ color: {C_TEXT}; }}"
+            f"QPushButton:checked {{ background: {C_ACCENT}; color: #111214; font-weight: 700; }}"
+        )
+        self._btn_mode_one_word = QPushButton("Từng từ")
+        self._btn_mode_highlight = QPushButton("Highlight câu")
+        self._btn_mode_accumulate = QPushButton("Hiện dần từ")
+        for btn, mkey in (
+            (self._btn_mode_one_word, "one_word"),
+            (self._btn_mode_highlight, "highlight"),
+            (self._btn_mode_accumulate, "accumulate"),
+        ):
+            btn.setCheckable(True)
+            btn.setFixedHeight(22)
+            btn.setStyleSheet(_mode_btn_qss)
+            btn.clicked.connect(lambda _c, mk=mkey: self._on_word_mode_changed(mk))
+            self._word_mode_group.addButton(btn)
+            mode_lay.addWidget(btn, 1)
+        self._btn_mode_one_word.setChecked(True)
+        body_lay.addWidget(mode_bar)
+
+        # Row 1A (One-Word mode): Words per cue + 1-click Impact style button
+        self._ow_mode_container = QWidget()
+        self._ow_mode_container.setStyleSheet("background: transparent; border: none;")
+        row1 = QHBoxLayout(self._ow_mode_container)
         row1.setContentsMargins(0, 0, 0, 0)
         row1.setSpacing(6)
         lbl_max = QLabel("Số từ:")
@@ -1818,7 +2128,7 @@ class SubtitleStyleEditor(QWidget):
         self._cmb_one_word_max.addItem("1 từ", 1)
         self._cmb_one_word_max.addItem("2 từ", 2)
         self._cmb_one_word_max.addItem("3 từ", 3)
-        self._cmb_one_word_max.setMinimumWidth(88)
+        self._cmb_one_word_max.setMinimumWidth(82)
         self._cmb_one_word_max.setStyleSheet(self._cmb_style(26))
         self._cmb_one_word_max.currentIndexChanged.connect(self._on_changed)
         row1.addWidget(self._cmb_one_word_max)
@@ -1832,7 +2142,98 @@ class SubtitleStyleEditor(QWidget):
         )
         self._btn_one_word_preset.clicked.connect(self._apply_one_word_impact_style)
         row1.addWidget(self._btn_one_word_preset, 1)
-        body_lay.addLayout(row1)
+        body_lay.addWidget(self._ow_mode_container)
+
+        # Row 1B (Highlight / Accumulate modes): Group length + custom colors + mode options + quick presets
+        self._wbw_group_container = QWidget()
+        self._wbw_group_container.setStyleSheet("background: transparent; border: none;")
+        wbw_lay = QVBoxLayout(self._wbw_group_container)
+        wbw_lay.setContentsMargins(0, 0, 0, 0)
+        wbw_lay.setSpacing(6)
+
+        grp_row = QHBoxLayout()
+        grp_row.setContentsMargins(0, 0, 0, 0)
+        grp_row.setSpacing(6)
+        lbl_gmax = QLabel("Cụm:")
+        lbl_gmax.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 11px; border: none; background: transparent;")
+        grp_row.addWidget(lbl_gmax)
+
+        self._cmb_word_group_max = QComboBox()
+        self._cmb_word_group_max.addItem("Cả câu", 0)
+        self._cmb_word_group_max.addItem("4 từ", 4)
+        self._cmb_word_group_max.addItem("6 từ", 6)
+        self._cmb_word_group_max.addItem("8 từ", 8)
+        self._cmb_word_group_max.setMinimumWidth(82)
+        self._cmb_word_group_max.setStyleSheet(self._cmb_style(26))
+        self._cmb_word_group_max.currentIndexChanged.connect(self._on_changed)
+        grp_row.addWidget(self._cmb_word_group_max)
+
+        self._cmb_wbw_preset = QComboBox()
+        self._cmb_wbw_preset.addItem("Preset mẫu...", "")
+        self._cmb_wbw_preset.addItem("Highlight: Hormozi Vàng", "hormozi")
+        self._cmb_wbw_preset.addItem("Highlight: Cam Nổi (Dim)", "orange_dim")
+        self._cmb_wbw_preset.addItem("Highlight: Kinh Dị Mint", "horror_mint")
+        self._cmb_wbw_preset.addItem("Hiện dần: Kể Chuyện", "story_acc")
+        self._cmb_wbw_preset.addItem("Hiện dần: Kinh Dị", "horror_acc")
+        self._cmb_wbw_preset.setStyleSheet(self._cmb_style(26))
+        def _on_wbw_preset_pick(_idx):
+            key = self._cmb_wbw_preset.currentData()
+            if key:
+                self._cmb_wbw_preset.blockSignals(True)
+                self._cmb_wbw_preset.setCurrentIndex(0)
+                self._cmb_wbw_preset.blockSignals(False)
+                self._apply_wbw_quick_preset(key)
+        self._cmb_wbw_preset.currentIndexChanged.connect(_on_wbw_preset_pick)
+        grp_row.addWidget(self._cmb_wbw_preset, 1)
+        wbw_lay.addLayout(grp_row)
+
+        # Highlight text color picker (freely customizable!)
+        hl_col_row = QHBoxLayout()
+        hl_col_row.setContentsMargins(0, 0, 0, 0)
+        hl_col_row.setSpacing(6)
+        lbl_hl = QLabel("Màu từ đọc:")
+        lbl_hl.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 11px; border: none; background: transparent;")
+        hl_col_row.addWidget(lbl_hl)
+        self._btn_word_hl_color = ColorPickerButton("#FFE600")
+        self._btn_word_hl_color.color_changed.connect(self._on_changed)
+        hl_col_row.addWidget(self._btn_word_hl_color, 1)
+        wbw_lay.addLayout(hl_col_row)
+
+        # Highlight-specific options: dim unspoken words (pure text color highlight, no per-word box)
+        self._wbw_highlight_opts = QWidget()
+        self._wbw_highlight_opts.setStyleSheet("background: transparent; border: none;")
+        hl_opt_lay = QVBoxLayout(self._wbw_highlight_opts)
+        hl_opt_lay.setContentsMargins(0, 0, 0, 0)
+        hl_opt_lay.setSpacing(4)
+
+        self._chk_word_dim = QCheckBox("Làm mờ từ chưa đọc tới")
+        self._chk_word_dim.setStyleSheet("font-size: 11px;")
+        self._chk_word_dim.stateChanged.connect(self._on_changed)
+        hl_opt_lay.addWidget(self._chk_word_dim)
+        wbw_lay.addWidget(self._wbw_highlight_opts)
+
+        # Accumulate-specific options: highlight latest word + fixed position
+        self._wbw_accumulate_opts = QWidget()
+        self._wbw_accumulate_opts.setStyleSheet("background: transparent; border: none;")
+        acc_opt_lay = QVBoxLayout(self._wbw_accumulate_opts)
+        acc_opt_lay.setContentsMargins(0, 0, 0, 0)
+        acc_opt_lay.setSpacing(4)
+
+        self._chk_word_hl_latest = QCheckBox("Tô màu nổi từ vừa xuất hiện")
+        self._chk_word_hl_latest.setChecked(True)
+        self._chk_word_hl_latest.setStyleSheet("font-size: 11px;")
+        self._chk_word_hl_latest.stateChanged.connect(self._on_changed)
+        acc_opt_lay.addWidget(self._chk_word_hl_latest)
+
+        self._chk_word_fixed_pos = QCheckBox("Cố định vị trí dòng (không giật ngang)")
+        self._chk_word_fixed_pos.setChecked(False)
+        self._chk_word_fixed_pos.setStyleSheet("font-size: 11px;")
+        self._chk_word_fixed_pos.stateChanged.connect(self._on_changed)
+        acc_opt_lay.addWidget(self._chk_word_fixed_pos)
+        wbw_lay.addWidget(self._wbw_accumulate_opts)
+
+        self._wbw_group_container.setVisible(False)
+        body_lay.addWidget(self._wbw_group_container)
 
         # Row 2: Uppercase + Strip soft punctuation
         row2 = QHBoxLayout()

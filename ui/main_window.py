@@ -161,6 +161,8 @@ class _OwPrepTask(QRunnable):
         wav_path: str,
         wav_key,
         cancel_event=None,
+        mode: str = "one_word",
+        group_max_words: int = 0,
     ):
         super().__init__()
         self.seq = seq
@@ -174,6 +176,8 @@ class _OwPrepTask(QRunnable):
         self.wav_path = wav_path
         self.wav_key = wav_key
         self.cancel_event = cancel_event
+        self.mode = mode if mode in ("one_word", "highlight", "accumulate") else "one_word"
+        self.group_max_words = max(0, int(group_max_words or 0))
         self.signals = _OwPrepSignals()
 
     def _is_cancelled(self) -> bool:
@@ -182,29 +186,53 @@ class _OwPrepTask(QRunnable):
     def run(self):
         created_wav = ""
         try:
-            from core.word_aligner import align_entries_to_words, extract_preview_audio_wav
+            from core.word_aligner import (
+                align_entries_to_word_groups,
+                align_entries_to_words,
+                extract_preview_audio_wav,
+            )
 
             if self._is_cancelled():
                 return
 
             cues = None
+            groups = None
             starts = None
             if self.need_cues:
                 entries = SrtService.parse(self.srt_path)
-                aligned = align_entries_to_words(
-                    entries,
-                    audio_path=self.audio_path,
-                    max_words=self.max_words,
-                    uppercase=False,  # format live so user can toggle ALL CAPS / punct mid-playback
-                    strip_punct=False,
-                    audio_sync=self.audio_sync,
-                    max_duration_s=60.0,
-                    cancel_check=self._is_cancelled,
-                )
-                if self._is_cancelled():
-                    return
-                cues = [(e.start_ms(), e.end_ms(), e.text) for e in aligned]
-                starts = [c[0] for c in cues]
+                if self.mode in ("highlight", "accumulate"):
+                    aligned_groups = align_entries_to_word_groups(
+                        entries,
+                        audio_path=self.audio_path,
+                        max_words_per_group=self.group_max_words,
+                        uppercase=False,  # format live mid-playback
+                        strip_punct=False,
+                        audio_sync=self.audio_sync,
+                        max_duration_s=60.0,
+                        cancel_check=self._is_cancelled,
+                    )
+                    if self._is_cancelled():
+                        return
+                    groups = [
+                        (g.start_ms, g.end_ms, [(w.start_ms, w.end_ms, w.text) for w in g.words])
+                        for g in aligned_groups
+                    ]
+                    starts = [g[0] for g in groups]
+                else:
+                    aligned = align_entries_to_words(
+                        entries,
+                        audio_path=self.audio_path,
+                        max_words=self.max_words,
+                        uppercase=False,  # format live so user can toggle ALL CAPS / punct mid-playback
+                        strip_punct=False,
+                        audio_sync=self.audio_sync,
+                        max_duration_s=60.0,
+                        cancel_check=self._is_cancelled,
+                    )
+                    if self._is_cancelled():
+                        return
+                    cues = [(e.start_ms(), e.end_ms(), e.text) for e in aligned]
+                    starts = [c[0] for c in cues]
 
             out_wav = self.wav_path
             if self.need_wav:
@@ -230,7 +258,9 @@ class _OwPrepTask(QRunnable):
                 self.signals.ready.emit(
                     self.seq,
                     {
+                        "mode": self.mode,
                         "cues": cues,
+                        "groups": groups,
                         "starts": starts,
                         "cues_key": self.cues_key if self.need_cues else None,
                         "wav_path": out_wav,
@@ -1185,7 +1215,9 @@ class MainWindow(QMainWindow):
         self._ow_timer = QTimer(self)
         self._ow_timer.setInterval(20)
         self._ow_timer.timeout.connect(self._on_ow_preview_tick)
+        self._ow_mode: str = "one_word"
         self._ow_cues: list[tuple[int, int, str]] = []
+        self._ow_groups: list[tuple[int, int, list[tuple[int, int, str]]]] = []
         self._ow_starts: list[int] = []
         self._ow_cache_key = None
         self._ow_temp_wav: str = ""
@@ -1228,8 +1260,24 @@ class MainWindow(QMainWindow):
         ow_on = bool(getattr(style, "one_word_enabled", False))
         if hasattr(self, "ow_preview_bar"):
             self.ow_preview_bar.setVisible(ow_on)
-            if not ow_on and (getattr(self, "_ow_playing", False) or getattr(self, "_ow_preparing", False)):
-                self._stop_one_word_preview()
+            is_ow_active = getattr(self, "_ow_playing", False) or getattr(self, "_ow_preparing", False)
+            if is_ow_active:
+                cur_mode = str(getattr(style, "word_caption_mode", "one_word") or "one_word")
+                cur_key = getattr(self, "_ow_cache_key", None)
+                cur_param = (
+                    int(getattr(style, "word_group_max_words", 0) or 0)
+                    if cur_mode in ("highlight", "accumulate")
+                    else int(getattr(style, "one_word_max_words", 1) or 1)
+                )
+                cur_sync = bool(getattr(style, "one_word_audio_sync", True))
+                # Stop active playback if Word-by-Word was turned off or alignment-affecting settings changed
+                align_changed = (
+                    cur_key is not None
+                    and len(cur_key) >= 7
+                    and (cur_key[4] != cur_mode or cur_key[5] != cur_param or cur_key[6] != cur_sync)
+                )
+                if not ow_on or align_changed:
+                    self._stop_one_word_preview()
         self._active_preset = None
 
     def _on_resolution_changed(self):
@@ -2030,39 +2078,14 @@ class MainWindow(QMainWindow):
                 self.pick_srt.set_selected_files(saved_srt_files)
                 self._log_debug(f"Restored {len(saved_srt_files)} saved SRT files")
 
-            # Load subtitle style from saved settings
-            preset = SubtitleStylePreset(
-                name="Restored",
-                font_name=s.get("font_name", "Arial"),
-                font_size=s.get("font_size", 40),
-                font_bold=bool(s.get("font_bold", False)),
-                font_italic=bool(s.get("font_italic", False)),
-                font_color=s.get("font_color", "#FFFFFF"),
-                stroke_color=s.get("stroke_color", "#000000"),
-                stroke_width=s.get("stroke_width", 2.0),
-                stroke_enabled=s.get("stroke_enabled", True),
-                bg_color=s.get("bg_color", "#000000"),
-                bg_opacity=s.get("bg_opacity", 0.6),
-                bg_padding_x=s.get("bg_padding_x", s.get("outline_size", 12)),
-                bg_padding_y=s.get("bg_padding_y", 4),
-                bg_corner_radius=s.get("bg_corner_radius", 4),
-                bg_enabled=s.get("bg_enabled", True),
-                shadow_color=s.get("shadow_color", "#000000"),
-                shadow_opacity=s.get("shadow_opacity", 0.8),
-                shadow_angle=s.get("shadow_angle", 45.0),
-                shadow_distance=s.get("shadow_distance", 3.0),
-                shadow_blur=s.get("shadow_blur", 2.0),
-                shadow_enabled=s.get("shadow_enabled", False),
-                alignment=s.get("subtitle_alignment", 2),
-                margin_v=s.get("margin_v", 50),
-                margin_l=s.get("margin_l", 20),
-                margin_r=s.get("margin_r", 20),
-                one_word_enabled=bool(s.get("one_word_enabled", False)),
-                one_word_max_words=int(s.get("one_word_max_words", 1)),
-                one_word_uppercase=bool(s.get("one_word_uppercase", True)),
-                one_word_strip_punct=bool(s.get("one_word_strip_punct", True)),
-                one_word_audio_sync=bool(s.get("one_word_audio_sync", True)),
-            )
+            # Load subtitle style from saved settings via sanitized SubtitleStylePreset.from_dict
+            style_payload = dict(s)
+            style_payload["name"] = "Restored"
+            if "alignment" not in style_payload and "subtitle_alignment" in style_payload:
+                style_payload["alignment"] = style_payload["subtitle_alignment"]
+            if "bg_padding_x" not in style_payload and "outline_size" in style_payload:
+                style_payload["bg_padding_x"] = style_payload["outline_size"]
+            preset = SubtitleStylePreset.from_dict(style_payload)
             self.style_panel.load_from_style(preset)
 
             self.cmb_resolution.setCurrentIndex(s.get("resolution", 0))
@@ -2200,12 +2223,14 @@ class MainWindow(QMainWindow):
             else:
                 self._on_mode_sub_clicked()
 
-            # Restore active presets and layer tabs
+            # Restore active presets and layer tabs (block signals so customized style isn't overwritten)
             active_preset_name = s.get("active_preset_name", "")
             if active_preset_name:
                 idx = self.cmb_preset.findText(active_preset_name)
                 if idx >= 0:
+                    self.cmb_preset.blockSignals(True)
                     self.cmb_preset.setCurrentIndex(idx)
+                    self.cmb_preset.blockSignals(False)
 
             if hasattr(self, "layer_tab_widget"):
                 self.layer_tab_widget.setCurrentIndex(0)
@@ -2329,6 +2354,14 @@ class MainWindow(QMainWindow):
             "one_word_uppercase": style.one_word_uppercase,
             "one_word_strip_punct": style.one_word_strip_punct,
             "one_word_audio_sync": style.one_word_audio_sync,
+            "word_caption_mode": style.word_caption_mode,
+            "word_group_max_words": style.word_group_max_words,
+            "word_highlight_color": style.word_highlight_color,
+            "word_highlight_bg_enabled": style.word_highlight_bg_enabled,
+            "word_highlight_bg_color": style.word_highlight_bg_color,
+            "word_dim_unspoken": style.word_dim_unspoken,
+            "word_highlight_latest": style.word_highlight_latest,
+            "word_accumulate_fixed_pos": style.word_accumulate_fixed_pos,
             "resolution": self.cmb_resolution.currentIndex(),
             "slow_min": self.spn_slow_min.value(),
             "slow_max": self.spn_slow_max.value(),
@@ -3658,11 +3691,15 @@ class MainWindow(QMainWindow):
         try:
             st_a = os.stat(audio_path)
             st_s = os.stat(srt_path)
+            wbw_mode = str(getattr(style, "word_caption_mode", "one_word") or "one_word")
+            group_max = int(getattr(style, "word_group_max_words", 0) or 0)
             wav_key = (os.path.abspath(audio_path), st_a.st_mtime_ns, st_a.st_size)
             cues_key = (
                 wav_key,
                 os.path.abspath(srt_path), st_s.st_mtime_ns, st_s.st_size,
-                style.one_word_max_words, style.one_word_audio_sync,
+                wbw_mode,
+                group_max if wbw_mode in ("highlight", "accumulate") else style.one_word_max_words,
+                style.one_word_audio_sync,
             )
             need_cues = (self._ow_cache_key != cues_key)
             need_wav = (
@@ -3705,6 +3742,8 @@ class MainWindow(QMainWindow):
                 wav_path=self._ow_temp_wav,
                 wav_key=wav_key,
                 cancel_event=cancel_ev,
+                mode=wbw_mode,
+                group_max_words=group_max,
             )
             task.signals.ready.connect(self._on_ow_prep_ready)
             task.signals.failed.connect(self._on_ow_prep_failed)
@@ -3725,9 +3764,11 @@ class MainWindow(QMainWindow):
                 _OW_TEMP_WAV_PATHS.discard(created_wav)
             return
         self._ow_preparing = False
-        if payload.get("cues") is not None:
-            self._ow_cues = payload["cues"]
-            self._ow_starts = payload["starts"]
+        if payload.get("cues_key") is not None:
+            self._ow_mode = payload.get("mode", "one_word")
+            self._ow_cues = payload.get("cues") or []
+            self._ow_groups = payload.get("groups") or []
+            self._ow_starts = payload.get("starts") or []
             self._ow_cache_key = payload["cues_key"]
         if payload.get("wav_key") is not None:
             old_wav = getattr(self, "_ow_temp_wav", "")
@@ -3755,6 +3796,10 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "Nghe thử 60s", f"Lỗi chuẩn bị nghe thử: {err_msg}")
 
     def _start_ow_playback(self):
+        from core.entitlements import Entitlements
+        if not Entitlements.from_license(getattr(self, "_license_info", None)).one_word_caption:
+            self._stop_one_word_preview()
+            return
         from PyQt6.QtCore import QUrl
         from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 
@@ -3803,6 +3848,53 @@ class MainWindow(QMainWindow):
             )
         return ""
 
+    def _apply_ow_preview_at(self, pos_ms: int):
+        mode = getattr(self, "_ow_mode", "one_word")
+        if mode in ("highlight", "accumulate"):
+            groups = getattr(self, "_ow_groups", None) or []
+            if not groups:
+                self.preview_widget.set_override_cue({})
+                return
+            import bisect
+            idx = bisect.bisect_right(self._ow_starts, pos_ms) - 1
+            if idx < 0 or idx >= len(groups):
+                self.preview_widget.set_override_cue({})
+                return
+            g_start, g_end, g_words = groups[idx]
+            if not (g_start <= pos_ms <= g_end) or not g_words:
+                self.preview_widget.set_override_cue({})
+                return
+            raw_active = 0
+            for wi, (ws, _we, _wt) in enumerate(g_words):
+                if pos_ms >= ws:
+                    raw_active = wi
+            from core.word_aligner import format_caption_text
+            style = getattr(self.preview_widget, "_style", None)
+            upper = bool(getattr(style, "one_word_uppercase", False))
+            strip = bool(getattr(style, "one_word_strip_punct", False))
+            live_mode = str(getattr(style, "word_caption_mode", mode) or mode)
+            if live_mode not in ("highlight", "accumulate"):
+                live_mode = mode
+            fmt_words: list[str] = []
+            mapped_active = 0
+            for wi, (_ws, _we, raw_wt) in enumerate(g_words):
+                ft = format_caption_text(raw_wt, uppercase=upper, strip_punct=strip)
+                if not ft:
+                    continue
+                if wi <= raw_active:
+                    mapped_active = len(fmt_words)
+                fmt_words.append(ft)
+            if not fmt_words:
+                self.preview_widget.set_override_cue({})
+                return
+            self.preview_widget.set_override_cue({
+                "words": fmt_words,
+                "active_idx": mapped_active,
+                "mode": live_mode,
+            })
+        else:
+            self.preview_widget.set_override_text(self._lookup_ow_word(pos_ms))
+
     def _on_ow_preview_tick(self):
         if not self._ow_playing or self._ow_player is None:
             return
@@ -3828,7 +3920,7 @@ class MainWindow(QMainWindow):
         if time_str != self._ow_last_time_str:
             self._ow_last_time_str = time_str
             self.lbl_ow_time.setText(time_str)
-        self.preview_widget.set_override_text(self._lookup_ow_word(pos))
+        self._apply_ow_preview_at(pos)
 
     def _on_ow_seek_moved(self, pos_ms: int):
         if self._ow_player is not None and self._ow_playing:
@@ -3837,7 +3929,7 @@ class MainWindow(QMainWindow):
             if time_str != self._ow_last_time_str:
                 self._ow_last_time_str = time_str
                 self.lbl_ow_time.setText(time_str)
-            self.preview_widget.set_override_text(self._lookup_ow_word(int(pos_ms)))
+            self._apply_ow_preview_at(int(pos_ms))
 
     def _stop_one_word_preview(self, cleanup_temp: bool = False):
         self._ow_prep_seq = getattr(self, "_ow_prep_seq", 0) + 1
