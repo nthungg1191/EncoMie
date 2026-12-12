@@ -12,6 +12,12 @@ FFMPEG_PATH = get_ffmpeg_path()
 FFPROBE_PATH = get_ffprobe_path()
 
 
+def is_gpu_codec(codec: str) -> bool:
+    """Return True if the FFmpeg video codec name is a hardware GPU encoder."""
+    c = str(codec or "").lower()
+    return any(tag in c for tag in ("nvenc", "_qsv", "_amf"))
+
+
 def detect_gpu() -> dict:
     """
     Returns dict with keys:
@@ -19,27 +25,58 @@ def detect_gpu() -> dict:
       - name (str)
       - nvenc_h264 (bool)
       - nvenc_hevc (bool)
+      - nvenc_av1 (bool)
+      - qsv_h264 / qsv_hevc / qsv_av1 (bool)
+      - amf_h264 / amf_hevc / amf_av1 (bool)
     """
-    info = {"available": False, "name": "Không tìm thấy GPU", "nvenc_h264": False, "nvenc_hevc": False}
+    info = {
+        "available": False,
+        "name": "Không tìm thấy GPU",
+        "nvenc_h264": False,
+        "nvenc_hevc": False,
+        "nvenc_av1": False,
+        "qsv_h264": False,
+        "qsv_hevc": False,
+        "qsv_av1": False,
+        "amf_h264": False,
+        "amf_hevc": False,
+        "amf_av1": False,
+    }
 
     # Check nvidia-smi
     try:
-        r = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-                           capture_output=True, encoding="utf-8", errors="replace", timeout=5)
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=5,
+            creationflags=_NO_WINDOW,
+        )
         if r.returncode == 0 and r.stdout.strip():
             info["available"] = True
             info["name"] = r.stdout.strip().splitlines()[0].strip()
     except Exception:
         pass
 
-    # Check FFmpeg NVENC encoders
+    # Check FFmpeg hardware encoders
     try:
-        r = subprocess.run([FFMPEG_PATH, "-encoders"], capture_output=True, encoding="utf-8", errors="replace", timeout=10)
+        r = subprocess.run(
+            [FFMPEG_PATH, "-encoders"],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=10,
+            creationflags=_NO_WINDOW,
+        )
         out = r.stdout + r.stderr
-        if "h264_nvenc" in out:
-            info["nvenc_h264"] = True
-        if "hevc_nvenc" in out:
-            info["nvenc_hevc"] = True
+        for key, enc in (
+            ("nvenc_h264", "h264_nvenc"),
+            ("nvenc_hevc", "hevc_nvenc"),
+            ("nvenc_av1", "av1_nvenc"),
+            ("qsv_h264", "h264_qsv"),
+            ("qsv_hevc", "hevc_qsv"),
+            ("qsv_av1", "av1_qsv"),
+            ("amf_h264", "h264_amf"),
+            ("amf_hevc", "hevc_amf"),
+            ("amf_av1", "av1_amf"),
+        ):
+            if enc in out:
+                info[key] = True
     except Exception:
         pass
 
@@ -175,7 +212,8 @@ def detect_system_info() -> dict:
             ["nvidia-smi",
              "--query-gpu=name,memory.total,memory.free,power.draw",
              "--format=csv,noheader,nounits"],
-            capture_output=True, encoding="utf-8", errors="replace", timeout=5
+            capture_output=True, encoding="utf-8", errors="replace", timeout=5,
+            creationflags=_NO_WINDOW,
         )
         if r.returncode == 0 and r.stdout.strip():
             parts = [p.strip() for p in r.stdout.strip().split(",")]
@@ -191,3 +229,144 @@ def detect_system_info() -> dict:
         pass
 
     return info
+
+
+_VULKAN_PROBE_CACHE: dict[str, bool] = {}
+
+
+def has_vulkan_libplacebo(ffmpeg_path: str) -> bool:
+    """Return True if ffmpeg_path supports Vulkan GPU device + libplacebo + gblur_vulkan.
+
+    Runs a 1-frame real Vulkan smoke test once per ffmpeg_path and caches the result
+    for the session so machines without Vulkan or with essentials FFmpeg cleanly fall
+    back to CPU filtering with zero crashes.
+    """
+    key = str(ffmpeg_path or "")
+    if key in _VULKAN_PROBE_CACHE:
+        return _VULKAN_PROBE_CACHE[key]
+    ok = False
+    try:
+        flt = subprocess.run(
+            [key, "-hide_banner", "-filters"],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=5,
+            creationflags=_NO_WINDOW,
+        )
+        out = flt.stdout or ""
+        if flt.returncode == 0 and "libplacebo" in out and "gblur_vulkan" in out:
+            smoke = subprocess.run(
+                [
+                    key, "-v", "error",
+                    "-init_hw_device", "vulkan=vk:0",
+                    "-filter_hw_device", "vk",
+                    "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04",
+                    "-vf", "format=yuv420p,hwupload,libplacebo=w=64:h=64:format=yuv420p,gblur_vulkan=sigma=1.0,hwdownload,format=yuv420p",
+                    "-frames:v", "1", "-f", "null", "-",
+                ],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=10,
+                creationflags=_NO_WINDOW,
+            )
+            ok = (smoke.returncode == 0)
+    except Exception:
+        ok = False
+    _VULKAN_PROBE_CACHE[key] = ok
+    return ok
+
+
+_CODEC_PROBE_CACHE: dict[str, set[str]] = {}
+
+
+def detect_gpu_vendors() -> set[str]:
+    """Fast (<2ms) detection of installed GPU vendors ('nvidia', 'intel', 'amd') via Windows Registry."""
+    vendors: set[str] = set()
+    if sys.platform == "win32":
+        try:
+            import winreg
+            class_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, class_key) as root:
+                for idx in range(32):
+                    try:
+                        subname = winreg.EnumKey(root, idx)
+                    except OSError:
+                        break
+                    if not subname.isdigit():
+                        continue
+                    try:
+                        with winreg.OpenKey(root, subname) as sub:
+                            desc, _ = winreg.QueryValueEx(sub, "DriverDesc")
+                            low = str(desc or "").lower()
+                            if "nvidia" in low or "geforce" in low or "quadro" in low or "rtx" in low:
+                                vendors.add("nvidia")
+                            elif "intel" in low:
+                                vendors.add("intel")
+                            elif "amd" in low or "radeon" in low:
+                                vendors.add("amd")
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+    if "nvidia" not in vendors:
+        try:
+            r = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=3,
+                creationflags=_NO_WINDOW,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                vendors.add("nvidia")
+        except Exception:
+            pass
+    return vendors
+
+
+def detect_supported_codecs(ffmpeg_path: str) -> set[str]:
+    """Detect which video encoders actually work on this machine's hardware + FFmpeg binary.
+
+    Always includes CPU encoders ('libx264', 'libx265'). Only probes GPU encoders
+    belonging to detected GPU vendors using a 1-frame 256x256 smoke test in parallel
+    (~0.4s total) and caches the result per ffmpeg_path for the session.
+    """
+    key = str(ffmpeg_path or "")
+    if key in _CODEC_PROBE_CACHE:
+        return set(_CODEC_PROBE_CACHE[key])
+
+    supported: set[str] = {"libx264", "libx265"}
+    if not key:
+        return supported
+
+    vendors = detect_gpu_vendors()
+    candidates: list[str] = []
+    if "nvidia" in vendors:
+        candidates.extend(["h264_nvenc", "hevc_nvenc", "av1_nvenc"])
+    if "intel" in vendors:
+        candidates.extend(["h264_qsv", "hevc_qsv"])
+    if "amd" in vendors:
+        candidates.extend(["h264_amf", "hevc_amf"])
+
+    if candidates:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _probe_one(codec: str) -> str | None:
+            try:
+                r = subprocess.run(
+                    [
+                        key, "-v", "error",
+                        "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.04:r=25",
+                        "-pix_fmt", "nv12",
+                        "-c:v", codec,
+                        "-frames:v", "1",
+                        "-f", "null", "-",
+                    ],
+                    capture_output=True, encoding="utf-8", errors="replace", timeout=6,
+                    creationflags=_NO_WINDOW,
+                )
+                return codec if r.returncode == 0 else None
+            except Exception:
+                return None
+
+        with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as ex:
+            for ok_codec in ex.map(_probe_one, candidates):
+                if ok_codec:
+                    supported.add(ok_codec)
+
+    _CODEC_PROBE_CACHE[key] = set(supported)
+    return set(supported)

@@ -91,6 +91,11 @@ DEFAULTS = {
     "active_logo_tab": 0,
     "active_video_tab": 0,
     "active_inspector_tab": 0,
+    "ui_theme": "dark",
+    "auto_check_updates": True,
+    "update_last_check_ts": 0,
+    "update_skipped_version": "",
+    "ultra_turbo": False,
 }
 
 
