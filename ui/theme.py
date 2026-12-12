@@ -148,6 +148,7 @@ _DARK_TO_LIGHT_HEX: dict[str, str] = {
     "#f1f5f9": "#0f172a",
     "#f5c27b": "#92400e",
     "#4ea87a": "#15803d",
+    "#38bdf8": "#0284c7",
 }
 _HEX_RE = re.compile(r"#[0-9a-fA-F]{6}\b")
 _PRESERVE_QSS_CLASS_NAMES = frozenset({

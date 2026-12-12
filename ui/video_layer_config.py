@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import pyqtSignal, Qt, QTimer
 
-from core.video_processor import ImageLayerConfig
+from core.video_processor import ImageLayerConfig, LayerMaskConfig
 from ui.collapsible_section import CollapsibleSection
 from ui.flow_layout import FlowWidget, StackedField
 
@@ -180,12 +180,17 @@ class VideoLayerConfigWidget(QWidget):
 
     changed = pyqtSignal()
     cropModeToggled = pyqtSignal(bool)
+    maskModeToggled = pyqtSignal(bool)
     eyedropperRequested = pyqtSignal(int)
 
     def __init__(self, index: int, parent=None):
         super().__init__(parent)
         self.index = index
         self.chroma_key_color = "#00FF00"
+        self._mask_cx = 0.5
+        self._mask_cy = 0.5
+        self._mask_rx = 0.42
+        self._mask_ry = 0.42
         self._loading = False
         self._init_ui()
 
@@ -314,12 +319,6 @@ class VideoLayerConfigWidget(QWidget):
         self.spn_size.setValue(30 if self.index == 1 else 15)
         self.spn_size.setSuffix(" %")
         self.spn_size.valueChanged.connect(self._on_changed)
-        self.spn_opacity = QSpinBox()
-        self.spn_opacity.setRange(10, 100)
-        self.spn_opacity.setValue(100)
-        self.spn_opacity.setSingleStep(5)
-        self.spn_opacity.setSuffix(" %")
-        self.spn_opacity.valueChanged.connect(self._on_changed)
         self.spn_speed = QSpinBox()
         self.spn_speed.setRange(10, 300)
         self.spn_speed.setValue(100)
@@ -334,7 +333,6 @@ class VideoLayerConfigWidget(QWidget):
         self.spn_blur.valueChanged.connect(self._on_changed)
         transform_flow = FlowWidget(max_columns=2)
         transform_flow.add_field("Size:", self.spn_size)
-        transform_flow.add_field("Độ mờ:", self.spn_opacity)
         self.row_speed_widget = transform_flow.add_field("Tốc độ:", self.spn_speed)
         transform_flow.add_field("Nhòe:", self.spn_blur)
         t_lay.addWidget(transform_flow)
@@ -412,6 +410,113 @@ class VideoLayerConfigWidget(QWidget):
         crop_flow.add_field("Phải:", self.spn_crop_r)
         self.sec_crop.body_layout.addWidget(crop_flow)
         content_lay.addWidget(self.sec_crop)
+
+        # Section 3b: Độ mờ (Opacity) — Premiere Pro-style dedicated section with Mask tools.
+        self.sec_opacity = CollapsibleSection("Độ mờ (Opacity)")
+        self.sec_mask = self.sec_opacity  # backwards-compatible alias
+
+        op_row = QHBoxLayout()
+        op_row.setSpacing(6)
+        lbl_op = QLabel("Opacity:")
+        lbl_op.setStyleSheet("font-size: 11px; font-weight: 600;")
+        self.spn_opacity = QSpinBox()
+        self.spn_opacity.setRange(0, 100)
+        self.spn_opacity.setValue(100)
+        self.spn_opacity.setSingleStep(5)
+        self.spn_opacity.setSuffix(" %")
+        self.spn_opacity.valueChanged.connect(self._on_changed)
+        op_row.addWidget(lbl_op)
+        op_row.addWidget(self.spn_opacity, 1)
+        self.sec_opacity.body_layout.addLayout(op_row)
+
+        # Premiere-style Mask toolbar: Ellipse | 4-Point Rect | Free Draw Bezier (Step 2)
+        shape_row = QHBoxLayout()
+        shape_row.setSpacing(6)
+        self.btn_mask_ellipse = QPushButton("◯ Ellipse")
+        self.btn_mask_ellipse.setCheckable(True)
+        self.btn_mask_ellipse.setToolTip("Tạo / chọn mặt nạ hình Elip (Create ellipse mask)")
+        self.btn_mask_rect = QPushButton("▭ 4-Point")
+        self.btn_mask_rect.setCheckable(True)
+        self.btn_mask_rect.setToolTip("Tạo / chọn mặt nạ hình chữ nhật (Create 4-point polygon mask)")
+        self.btn_mask_bezier = QPushButton("✎ Bezier")
+        self.btn_mask_bezier.setEnabled(False)
+        self.btn_mask_bezier.setToolTip("Free Draw Bezier (Bước 2 — sắp ra mắt)")
+        shape_btn_qss = (
+            "QPushButton { background: rgba(56, 189, 248, 0.10); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35); "
+            "padding: 4px 6px; border-radius: 4px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(56, 189, 248, 0.20); }"
+            "QPushButton:checked { background: #38bdf8; color: #0f172a; border-color: #38bdf8; font-weight: 700; }"
+            "QPushButton:disabled { color: #777b86; border-color: rgba(119, 123, 134, 0.3); background: transparent; }"
+        )
+        self.btn_mask_ellipse.setStyleSheet(shape_btn_qss)
+        self.btn_mask_rect.setStyleSheet(shape_btn_qss)
+        self.btn_mask_bezier.setStyleSheet(shape_btn_qss)
+        self.btn_mask_ellipse.clicked.connect(lambda: self._toggle_mask_shape("ellipse"))
+        self.btn_mask_rect.clicked.connect(lambda: self._toggle_mask_shape("rect"))
+        shape_row.addWidget(self.btn_mask_ellipse, 1)
+        shape_row.addWidget(self.btn_mask_rect, 1)
+        shape_row.addWidget(self.btn_mask_bezier, 1)
+        self.sec_opacity.body_layout.addLayout(shape_row)
+
+        self.chk_mask_enabled = QCheckBox("Mask (1)")
+        self.chk_mask_enabled.setStyleSheet("font-size: 11px; font-weight: 600;")
+        self.chk_mask_enabled.stateChanged.connect(self._on_mask_enabled_changed)
+        self.sec_opacity.body_layout.addWidget(self.chk_mask_enabled)
+
+        self.mask_params_frame = QWidget()
+        mask_lay = QVBoxLayout(self.mask_params_frame)
+        mask_lay.setContentsMargins(0, 4, 0, 0)
+        mask_lay.setSpacing(6)
+
+        mask_tool_row = QHBoxLayout()
+        mask_tool_row.setSpacing(6)
+        self.btn_mask_mode = QPushButton("Mask Path (Chỉnh Preview)")
+        self.btn_mask_mode.setCheckable(True)
+        self.btn_mask_mode.setStyleSheet(
+            "QPushButton { background: rgba(56, 189, 248, 0.12); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.45); "
+            "padding: 4px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(56, 189, 248, 0.22); }"
+            "QPushButton:checked { background: #38bdf8; color: #0f172a; border-color: #38bdf8; font-weight: 700; }"
+        )
+        self.btn_mask_mode.toggled.connect(self._on_mask_mode_toggled)
+        mask_tool_row.addWidget(self.btn_mask_mode, 2)
+
+        self.btn_mask_reset = QPushButton("Reset")
+        self.btn_mask_reset.setToolTip("Đặt lại vùng mặt nạ về giữa khung hình")
+        self.btn_mask_reset.clicked.connect(self._reset_mask_geometry)
+        mask_tool_row.addWidget(self.btn_mask_reset, 1)
+        mask_lay.addLayout(mask_tool_row)
+
+        self.spn_mask_feather = SliderSpinBox(
+            "Mask Feather:", minimum=0.0, maximum=500.0, step=1.0, default=10.0, decimals=1,
+            tooltip="Làm mềm viền mặt nạ (0 – 500 px, giống Premiere Pro)",
+        )
+        self.spn_mask_feather.valueChanged.connect(self._on_changed)
+        mask_lay.addWidget(self.spn_mask_feather)
+
+        self.spn_mask_opacity = SliderSpinBox(
+            "Mask Opacity (%):", minimum=0.0, maximum=100.0, step=1.0, default=100.0, decimals=1,
+            tooltip="Độ đậm vùng mặt nạ (0 – 100%, giống Premiere Pro)",
+        )
+        self.spn_mask_opacity.valueChanged.connect(self._on_changed)
+        mask_lay.addWidget(self.spn_mask_opacity)
+
+        self.spn_mask_expansion = SliderSpinBox(
+            "Mask Expansion:", minimum=-200.0, maximum=200.0, step=1.0, default=0.0, decimals=1,
+            tooltip="Mở rộng (+) hoặc thu hẹp (-) vùng mặt nạ (-200 – +200 px)",
+        )
+        self.spn_mask_expansion.valueChanged.connect(self._on_changed)
+        mask_lay.addWidget(self.spn_mask_expansion)
+
+        self.chk_mask_inverted = QCheckBox("Inverted")
+        self.chk_mask_inverted.setToolTip("Đảo ngược vùng mặt nạ (khoét lỗ bên trong)")
+        self.chk_mask_inverted.setStyleSheet("font-size: 11px;")
+        self.chk_mask_inverted.stateChanged.connect(self._on_changed)
+        mask_lay.addWidget(self.chk_mask_inverted)
+
+        self.mask_params_frame.setVisible(False)
+        self.sec_opacity.body_layout.addWidget(self.mask_params_frame)
+        content_lay.addWidget(self.sec_opacity)
 
         # Section 4: Chroma Key - collapsed by default.
         self.sec_chroma = CollapsibleSection("Chroma Key")
@@ -585,6 +690,9 @@ class VideoLayerConfigWidget(QWidget):
     def _on_crop_mode_toggled(self, checked: bool):
         if checked:
             self.btn_crop_mode.setText("Đang Crop (Tắt)")
+            if self.btn_mask_mode.isChecked():
+                self.set_mask_mode_checked(False)
+                self.maskModeToggled.emit(False)
         else:
             self.btn_crop_mode.setText("Bật Crop Mode")
         self.cropModeToggled.emit(checked)
@@ -598,6 +706,63 @@ class VideoLayerConfigWidget(QWidget):
         self.btn_crop_mode.setChecked(checked)
         self.btn_crop_mode.setText("Đang Crop (Tắt)" if checked else "Bật Crop Mode")
         self.btn_crop_mode.blockSignals(False)
+
+    def _on_mask_enabled_changed(self):
+        on = self.chk_mask_enabled.isChecked()
+        self.mask_params_frame.setVisible(on)
+        if not on:
+            self.btn_mask_ellipse.blockSignals(True)
+            self.btn_mask_rect.blockSignals(True)
+            self.btn_mask_ellipse.setChecked(False)
+            self.btn_mask_rect.setChecked(False)
+            self.btn_mask_ellipse.blockSignals(False)
+            self.btn_mask_rect.blockSignals(False)
+            if self.btn_mask_mode.isChecked():
+                self.set_mask_mode_checked(False)
+                self.maskModeToggled.emit(False)
+        elif not self.btn_mask_ellipse.isChecked() and not self.btn_mask_rect.isChecked():
+            self.btn_mask_ellipse.blockSignals(True)
+            self.btn_mask_ellipse.setChecked(True)
+            self.btn_mask_ellipse.blockSignals(False)
+        self._on_changed()
+
+    def _toggle_mask_shape(self, shape: str):
+        """Premiere-style shape button: clicking Ellipse/4-Point enables Mask and selects shape."""
+        self.btn_mask_ellipse.blockSignals(True)
+        self.btn_mask_rect.blockSignals(True)
+        self.btn_mask_ellipse.setChecked(shape != "rect")
+        self.btn_mask_rect.setChecked(shape == "rect")
+        self.btn_mask_ellipse.blockSignals(False)
+        self.btn_mask_rect.blockSignals(False)
+        if not self.chk_mask_enabled.isChecked():
+            self.chk_mask_enabled.setChecked(True)
+            return
+        self._on_changed()
+
+    def _on_mask_mode_toggled(self, checked: bool):
+        self.btn_mask_mode.setText("Đang chỉnh Mask (Tắt)" if checked else "Mask Path (Chỉnh Preview)")
+        if checked and self.btn_crop_mode.isChecked():
+            self.set_crop_mode_checked(False)
+            self.cropModeToggled.emit(False)
+        self.maskModeToggled.emit(checked)
+        self._refresh_section_badges()
+
+    def set_mask_mode_checked(self, checked: bool):
+        checked = bool(checked)
+        self.btn_mask_mode.blockSignals(True)
+        self.btn_mask_mode.setChecked(checked)
+        self.btn_mask_mode.setText("Đang chỉnh Mask (Tắt)" if checked else "Mask Path (Chỉnh Preview)")
+        self.btn_mask_mode.blockSignals(False)
+
+    def set_mask_geometry(self, cx: float, cy: float, rx: float, ry: float):
+        self._mask_cx = max(0.0, min(1.0, float(cx)))
+        self._mask_cy = max(0.0, min(1.0, float(cy)))
+        self._mask_rx = max(0.02, min(1.0, float(rx)))
+        self._mask_ry = max(0.02, min(1.0, float(ry)))
+
+    def _reset_mask_geometry(self):
+        self._mask_cx, self._mask_cy, self._mask_rx, self._mask_ry = 0.5, 0.5, 0.42, 0.42
+        self._on_changed()
 
     def _on_chroma_enabled_changed(self, state: int):
         # In PyQt6, check state can be an int or CheckState
@@ -641,7 +806,7 @@ class VideoLayerConfigWidget(QWidget):
         if not hasattr(self, "sec_curves"):
             return  # called mid-construction, before every section exists yet
 
-        self.sec_transform.set_subtitle(f"{self.spn_size.value()}% · {self.spn_opacity.value()}%")
+        self.sec_transform.set_subtitle(f"{self.spn_size.value()}%")
         self.sec_margin.set_subtitle(
             f"{self.spn_margin_t.value()}·{self.spn_margin_b.value()}·"
             f"{self.spn_margin_l.value()}·{self.spn_margin_r.value()}"
@@ -655,6 +820,18 @@ class VideoLayerConfigWidget(QWidget):
             self.sec_crop.set_badge("BẬT", "on")
         else:
             self.sec_crop.set_badge("TẮT", "off")
+
+        mask_on = self.chk_mask_enabled.isChecked()
+        op_val = self.spn_opacity.value()
+        self.sec_opacity.set_subtitle(f"{op_val}%")
+        if self.btn_mask_mode.isChecked() and mask_on:
+            self.sec_opacity.set_badge("ĐANG CHỈNH", "warn")
+        elif mask_on:
+            self.sec_opacity.set_badge("MASK", "on")
+        elif op_val < 100:
+            self.sec_opacity.set_badge(f"{op_val}%", "on")
+        else:
+            self.sec_opacity.set_badge("100%", "off")
 
         chroma_on = self.chk_chroma_enabled.isChecked()
         self.sec_chroma.set_badge("BẬT" if chroma_on else "TẮT", "on" if chroma_on else "off")
@@ -715,6 +892,19 @@ class VideoLayerConfigWidget(QWidget):
         cfg_obj.blur = self.spn_blur.value()
         cfg_obj.color_grade = self.color_panel.get_config()
         cfg_obj.crop_mode = self.btn_crop_mode.isChecked()
+        cfg_obj.mask = LayerMaskConfig(
+            enabled=self.chk_mask_enabled.isChecked(),
+            shape="rect" if self.btn_mask_rect.isChecked() else "ellipse",
+            cx=self._mask_cx,
+            cy=self._mask_cy,
+            rx=self._mask_rx,
+            ry=self._mask_ry,
+            feather=float(self.spn_mask_feather.value()),
+            mask_opacity=float(self.spn_mask_opacity.value()),
+            expansion=float(self.spn_mask_expansion.value()),
+            inverted=self.chk_mask_inverted.isChecked(),
+        )
+        cfg_obj.mask_mode = self.btn_mask_mode.isChecked()
         cfg_obj.source_type = idx # Save index
         return cfg_obj
 
@@ -781,6 +971,20 @@ class VideoLayerConfigWidget(QWidget):
             self.luma_params_frame.setVisible(self.chk_luma_enabled.isChecked())
 
             self.color_panel.set_config(getattr(cfg_obj, "color_grade", None))
+            m_cfg = LayerMaskConfig.from_dict(getattr(cfg_obj, "mask", None))
+            self.chk_mask_enabled.setChecked(m_cfg.enabled)
+            self.btn_mask_ellipse.setChecked(m_cfg.enabled and m_cfg.shape != "rect")
+            self.btn_mask_rect.setChecked(m_cfg.enabled and m_cfg.shape == "rect")
+            self._mask_cx = m_cfg.cx
+            self._mask_cy = m_cfg.cy
+            self._mask_rx = m_cfg.rx
+            self._mask_ry = m_cfg.ry
+            self.spn_mask_feather.setValue(m_cfg.feather)
+            self.spn_mask_opacity.setValue(m_cfg.mask_opacity)
+            self.spn_mask_expansion.setValue(m_cfg.expansion)
+            self.chk_mask_inverted.setChecked(m_cfg.inverted)
+            self.mask_params_frame.setVisible(m_cfg.enabled)
+            self.set_mask_mode_checked(bool(getattr(cfg_obj, "mask_mode", False) and m_cfg.enabled))
         finally:
             self._loading = False
 

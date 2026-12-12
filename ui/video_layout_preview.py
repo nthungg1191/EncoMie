@@ -12,6 +12,7 @@ class VideoLayoutPreview(QWidget):
     layerMoved = pyqtSignal(int, int, int, int, int) # index, t, b, l, r
     layerResized = pyqtSignal(int, int) # index, scale_pct
     layerCropped = pyqtSignal(int, int, int, int, int) # index, t, b, l, r
+    layerMaskChanged = pyqtSignal(int, float, float, float, float) # index, cx, cy, rx, ry
     colorPicked = pyqtSignal(int, str) # index (1-based), hex_color
     bgZoomChanged = pyqtSignal(float)
 
@@ -24,6 +25,9 @@ class VideoLayoutPreview(QWidget):
         self._configs = {} # index -> ImageLayerConfig
         self._selected_index = 1 # Layer 1 selected by default
         self._is_crop_mode = False
+        self._is_mask_mode = False
+        self._mask_handle = None
+        self._mask_start_geom = None
         self._eyedropper_active = False
         self._bg_zoom = 100.0
         self._bg_blur = 0.0
@@ -74,6 +78,8 @@ class VideoLayoutPreview(QWidget):
 
     def set_target_resolution(self, w: int, h: int):
         # Update virtual workspace size matching the target aspect ratio
+        self._target_w = int(w) if w > 0 else 1280
+        self._target_h = int(h) if h > 0 else 720
         self._ws_w = 400
         self._ws_h = int(400 * (h / float(w))) if w > 0 else 225
         self.update()
@@ -122,6 +128,15 @@ class VideoLayoutPreview(QWidget):
 
     def set_crop_mode(self, enabled: bool):
         self._is_crop_mode = enabled
+        if enabled:
+            self._is_mask_mode = False
+        self._active_drag = None
+        self.update()
+
+    def set_mask_mode(self, enabled: bool):
+        self._is_mask_mode = bool(enabled)
+        if self._is_mask_mode:
+            self._is_crop_mode = False
         self._active_drag = None
         self.update()
 
@@ -390,7 +405,18 @@ class VideoLayoutPreview(QWidget):
                 src_b = max(0, min(lh - src_t - 10, src_b))
                 
                 source_rect = QRect(src_l, src_t, lw - src_l - src_r, lh - src_t - src_b)
-                p.drawImage(cropped_rect, layer_img, source_rect)
+                layer_mask = getattr(cfg, "mask", None)
+                if layer_mask is not None and hasattr(layer_mask, "is_active") and layer_mask.is_active():
+                    from ui.mask_preview_utils import apply_mask_to_qimage
+
+                    _th = float(getattr(self, "_target_h", 720) or 720)
+                    _layer_th = max(2.0, _th * (cropped_rect.height() / max(1.0, float(vh))))
+                    masked_img = apply_mask_to_qimage(
+                        layer_img, layer_mask, source_rect=source_rect, target_layer_h=_layer_th
+                    )
+                    p.drawImage(cropped_rect, masked_img)
+                else:
+                    p.drawImage(cropped_rect, layer_img, source_rect)
                 p.restore()
                 p.setBrush(Qt.BrushStyle.NoBrush)
             else:
@@ -416,7 +442,7 @@ class VideoLayoutPreview(QWidget):
 
         # Draw handles for the selected layer (8 handles in Layout Mode)
         active_rect = self._layer_rects.get(self._selected_index)
-        if getattr(self, "_show_guides", True) and active_rect and not active_rect.isEmpty() and not self._is_crop_mode:
+        if getattr(self, "_show_guides", True) and active_rect and not active_rect.isEmpty() and not self._is_crop_mode and not self._is_mask_mode:
             p.save()
             border_color = colors[self._selected_index][1]
             p.setBrush(QBrush(border_color))
@@ -439,6 +465,14 @@ class VideoLayoutPreview(QWidget):
             # 8. Right-Center (E)
             p.drawRect(active_rect.right() - 3, active_rect.top() + active_rect.height() // 2 - 3, 6, 6)
             p.restore()
+
+        # Draw Mask Overlay (only if Mask Edit Mode & guides are active)
+        if getattr(self, "_show_guides", True) and self._is_mask_mode and active_rect and not active_rect.isEmpty():
+            _mcfg = self._configs.get(self._selected_index)
+            _lmask = getattr(_mcfg, "mask", None) if _mcfg is not None else None
+            if _lmask is not None and hasattr(_lmask, "is_active") and _lmask.is_active():
+                from ui.mask_preview_utils import draw_mask_overlay
+                draw_mask_overlay(p, active_rect, _lmask)
 
         # Draw Crop Box (only if Crop Mode is active)
         uncropped_rect = self._uncropped_layer_rects.get(self._selected_index)
@@ -525,6 +559,21 @@ class VideoLayoutPreview(QWidget):
             return
 
         
+        # 0. Check Mask Edit Mode click interaction
+        if self._is_mask_mode:
+            active_rect = self._layer_rects.get(self._selected_index)
+            cfg = self._configs.get(self._selected_index)
+            lmask = getattr(cfg, "mask", None) if cfg is not None else None
+            if active_rect and lmask is not None and lmask.is_active():
+                from ui.mask_preview_utils import hit_test_mask_handle
+                mh = hit_test_mask_handle(pos, active_rect, lmask)
+                if mh:
+                    self._active_drag = "mask"
+                    self._mask_handle = mh
+                    self._start_mouse = pos
+                    self._mask_start_geom = (lmask.cx, lmask.cy, lmask.rx, lmask.ry)
+            return
+
         # 1. Check Crop Mode click interaction
         if self._is_crop_mode:
             active_rect = self._uncropped_layer_rects.get(self._selected_index)
@@ -729,11 +778,27 @@ class VideoLayoutPreview(QWidget):
 
             self.layerCropped.emit(self._selected_index, cfg.crop_t, cfg.crop_b, cfg.crop_l, cfg.crop_r)
             self.update()
+        elif self._active_drag == "mask" and self._mask_handle and self._mask_start_geom is not None:
+            active_rect = self._layer_rects.get(self._selected_index)
+            cfg = self._configs.get(self._selected_index)
+            lmask = getattr(cfg, "mask", None) if cfg is not None else None
+            if active_rect and lmask is not None:
+                from ui.mask_preview_utils import compute_dragged_mask_geometry
+                dx_px = pos.x() - self._start_mouse.x()
+                dy_px = pos.y() - self._start_mouse.y()
+                cx, cy, rx, ry = compute_dragged_mask_geometry(
+                    self._mask_handle, dx_px, dy_px, active_rect, self._mask_start_geom
+                )
+                lmask.cx, lmask.cy, lmask.rx, lmask.ry = cx, cy, rx, ry
+                self.layerMaskChanged.emit(self._selected_index, cx, cy, rx, ry)
+                self.update()
 
     def mouseReleaseEvent(self, event):
         self._active_drag = None
         self._resize_handle = None
         self._crop_handle = None
+        self._mask_handle = None
+        self._mask_start_geom = None
         self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def wheelEvent(self, event):
@@ -751,6 +816,17 @@ class VideoLayoutPreview(QWidget):
             return
 
         # Update pointer cursor visual based on hover position
+        if self._is_mask_mode:
+            active_rect = self._layer_rects.get(self._selected_index)
+            cfg = self._configs.get(self._selected_index)
+            lmask = getattr(cfg, "mask", None) if cfg is not None else None
+            if active_rect and lmask is not None and lmask.is_active():
+                from ui.mask_preview_utils import cursor_for_mask_handle, hit_test_mask_handle
+                self.setCursor(cursor_for_mask_handle(hit_test_mask_handle(pos, active_rect, lmask)))
+            else:
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+            return
+
         if self._is_crop_mode:
             active_rect = self._layer_rects.get(self._selected_index)
             if active_rect:

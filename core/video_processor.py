@@ -80,6 +80,67 @@ class FilePair:
 
 
 @dataclass
+class LayerMaskConfig:
+    """Premiere-style static Opacity Mask for an overlay layer (Ellipse / Rect; Bezier-ready).
+
+    All spatial coordinates (cx, cy, rx, ry) are normalized [0.0 .. 1.0] relative
+    to the cropped layer bounding box so masks scale identically across 720p/1080p/4K.
+    """
+    enabled: bool = False
+    shape: str = "ellipse"      # "ellipse" | "rect" (future Step 2: "bezier")
+    cx: float = 0.5             # normalized center X [0.0 .. 1.0]
+    cy: float = 0.5             # normalized center Y [0.0 .. 1.0]
+    rx: float = 0.42            # normalized half-width [0.02 .. 1.0]
+    ry: float = 0.42            # normalized half-height [0.02 .. 1.0]
+    feather: float = 10.0       # Mask Feather in px (0..500 at 720p ref, Premiere-style)
+    mask_opacity: float = 100.0 # Mask Opacity in % (0..100, Premiere-style)
+    expansion: float = 0.0      # Mask Expansion in px (-200..+200, Premiere-style)
+    inverted: bool = False      # Inverted (cut hole inside, keep outside)
+    points: list = field(default_factory=list)  # reserved for Step 2 Free Draw Bezier
+
+    def is_active(self) -> bool:
+        return bool(self.enabled and self.shape in ("ellipse", "rect", "bezier"))
+
+    def to_dict(self) -> dict:
+        return {
+            "enabled": bool(self.enabled),
+            "shape": str(self.shape or "ellipse"),
+            "cx": round(float(self.cx), 4),
+            "cy": round(float(self.cy), 4),
+            "rx": round(float(self.rx), 4),
+            "ry": round(float(self.ry), 4),
+            "feather": round(float(self.feather), 2),
+            "mask_opacity": round(float(self.mask_opacity), 2),
+            "expansion": round(float(self.expansion), 2),
+            "inverted": bool(self.inverted),
+            "points": list(self.points or []),
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> "LayerMaskConfig":
+        if isinstance(data, cls):
+            return copy.deepcopy(data)
+        if not isinstance(data, dict):
+            return cls()
+        shape = str(data.get("shape", "ellipse") or "ellipse").lower()
+        if shape not in ("ellipse", "rect", "bezier"):
+            shape = "ellipse"
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            shape=shape,
+            cx=max(0.0, min(1.0, float(data.get("cx", 0.5)))),
+            cy=max(0.0, min(1.0, float(data.get("cy", 0.5)))),
+            rx=max(0.02, min(1.0, float(data.get("rx", 0.42)))),
+            ry=max(0.02, min(1.0, float(data.get("ry", 0.42)))),
+            feather=max(0.0, min(500.0, float(data.get("feather", 10.0)))),
+            mask_opacity=max(0.0, min(100.0, float(data.get("mask_opacity", 100.0)))),
+            expansion=max(-200.0, min(200.0, float(data.get("expansion", 0.0)))),
+            inverted=bool(data.get("inverted", False)),
+            points=list(data.get("points", []) or []),
+        )
+
+
+@dataclass
 class ImageLayerConfig:
     enabled: bool = False
     path: str = ""
@@ -111,6 +172,8 @@ class ImageLayerConfig:
     luma_key_softness: float = 0.05
     blur: float = 0.0
     color_grade: "Optional[ColorGrade]" = None
+    mask: "Optional[LayerMaskConfig]" = None
+    mask_mode: bool = False   # UI-only: mask-edit tool active on preview for this layer
 
 
 def _identity_curve():
@@ -1960,7 +2023,9 @@ def _build_layer_filter_spec(
     grade_filter = f"{_cg}," if _cg else ""
 
     needs_rgba = bool(chroma_filter) or bool(grade_filter)
-    needs_alpha = needs_rgba or bool(luma_filter) or bool(blur_filter) or (layer.opacity < 0.999)
+    _mask_obj = getattr(layer, "mask", None)
+    _has_mask = bool(_mask_obj and hasattr(_mask_obj, "is_active") and _mask_obj.is_active())
+    needs_alpha = needs_rgba or bool(luma_filter) or bool(blur_filter) or (layer.opacity < 0.999) or _has_mask
     if needs_rgba:
         layer_fmt = "rgba"
     elif needs_alpha:
@@ -2379,13 +2444,18 @@ def _optimize_active_layers_with_prebake(
     n = len(active_layers)
     while i < n:
         layer, path = active_layers[i]
-        if _is_video_path(path):
+        _m = getattr(layer, "mask", None)
+        if _is_video_path(path) or (_m and hasattr(_m, "is_active") and _m.is_active()):
             result.append((layer, path, False))
             i += 1
             continue
-        # Gather contiguous static image layers to preserve z-order
+        # Gather contiguous static image layers (without masks) to preserve z-order
         j = i
-        while j < n and not _is_video_path(active_layers[j][1]):
+        while j < n:
+            _lj, _pj = active_layers[j]
+            _mj = getattr(_lj, "mask", None)
+            if _is_video_path(_pj) or (_mj and hasattr(_mj, "is_active") and _mj.is_active()):
+                break
             j += 1
         run = active_layers[i:j]
         if len(run) >= 2:
@@ -2578,7 +2648,9 @@ def build_ffmpeg_cmd(
             target_fps_num=target_fps_num,
             temp_dir=temp_dir,
         )
-        if loop_cache_dir is not None and _is_video_path(resolved_path):
+        _layer_mask = getattr(layer, "mask", None)
+        _has_mask = bool(_layer_mask and hasattr(_layer_mask, "is_active") and _layer_mask.is_active())
+        if loop_cache_dir is not None and _is_video_path(resolved_path) and not _has_mask:
             baked_loop = _prebake_short_loop_layer(
                 layer,
                 resolved_path,
@@ -2737,7 +2809,42 @@ def build_ffmpeg_cmd(
     for idx, (_layer, _resolved_path, _is_baked_png, chain, overlay_pos, _is_baked_loop, _is_alpha_baked) in enumerate(layer_specs):
         input_index = layer_base_input_idx + idx
         layer_output = f"v_layer_{idx}"
-        filter_parts.append(f"[{input_index}:v]{chain}[{layer_output}]")
+        _layer_mask = getattr(_layer, "mask", None)
+        _has_mask = (not _is_baked_png) and bool(
+            _layer_mask and hasattr(_layer_mask, "is_active") and _layer_mask.is_active()
+        )
+        if _has_mask:
+            from core.mask_renderer import write_mask_png
+
+            lw_o, lh_o = probe_resolution(_resolved_path)
+            _ws_w = float(target_w_int) if is_edit_sub else 400.0
+            _ws_h = float(target_h_int) if is_edit_sub else ((400.0 * target_h_int / target_w_int) if target_w_int else 225.0)
+            if _layer.size <= 150 and lw_o > 0 and lh_o > 0:
+                _sf = min((_ws_w * (_layer.size / 100.0)) / float(lw_o), (_ws_h * (_layer.size / 100.0)) / float(lh_o))
+                _lw_v, _lh_v = lw_o * _sf, lh_o * _sf
+            else:
+                _lw_v = float(_layer.size)
+                _lh_v = (_lw_v * lh_o / float(lw_o)) if lw_o > 0 else float(_layer.size)
+            _cw_v = max(10.0, _lw_v - getattr(_layer, "crop_l", 0) - getattr(_layer, "crop_r", 0))
+            _ch_v = max(10.0, _lh_v - getattr(_layer, "crop_t", 0) - getattr(_layer, "crop_b", 0))
+            _pw = max(4, (int(target_w_int * (_cw_v / _ws_w)) // 2) * 2)
+            _ph = max(4, (int(target_h_int * (_ch_v / _ws_h)) // 2) * 2)
+            _mask_dir = Path(temp_dir) if temp_dir is not None else (Path(tempfile.gettempdir()) / "encomie_masks")
+            _mask_png = write_mask_png(_layer_mask, _pw, _ph, _mask_dir)
+            _esc_mask = _escape_ffmpeg_filter_path(str(_mask_png))
+
+            # Multiply static grayscale mask into layer's existing alpha (preserves opacity & chroma/luma key)
+            # Note: movie= without loop=0 yields 1 frame, and blend=shortest=0:repeatlast=1 (default)
+            # reuses that single frame for every video frame with zero extra decoding & terminates cleanly!
+            filter_parts.append(f"[{input_index}:v]{chain},format=yuva420p[v_lm_pre_{idx}]")
+            filter_parts.append(f"[v_lm_pre_{idx}]split=2[v_lm_c_{idx}][v_lm_a_{idx}]")
+            filter_parts.append(f"[v_lm_a_{idx}]alphaextract[v_lm_ae_{idx}]")
+            filter_parts.append(f"movie='{_esc_mask}',format=gray[v_lm_mr_{idx}]")
+            filter_parts.append(f"[v_lm_mr_{idx}][v_lm_ae_{idx}]scale2ref[v_lm_ms_{idx}][v_lm_as_{idx}]")
+            filter_parts.append(f"[v_lm_as_{idx}][v_lm_ms_{idx}]blend=all_mode=multiply:eof_action=repeat[v_lm_am_{idx}]")
+            filter_parts.append(f"[v_lm_c_{idx}][v_lm_am_{idx}]alphamerge[{layer_output}]")
+        else:
+            filter_parts.append(f"[{input_index}:v]{chain}[{layer_output}]")
         next_base = f"v_base_next_{idx}" if idx < len(layer_specs) - 1 else "v_layers_out"
         filter_parts.append(f"[{current_base}][{layer_output}]overlay={overlay_pos}:format=yuv420[{next_base}]")
         current_base = next_base

@@ -658,6 +658,7 @@ class LiveFramePreview(SubtitlePreviewWidget):
     layerMoved = pyqtSignal(int, int, int, int, int)
     layerResized = pyqtSignal(int, int)
     layerCropped = pyqtSignal(int, int, int, int, int)
+    layerMaskChanged = pyqtSignal(int, float, float, float, float)
     bgZoomChanged = pyqtSignal(float)
     subtitleMoved = pyqtSignal(int, int, int, int)  # (alignment, margin_v, margin_l, margin_r)
 
@@ -686,6 +687,9 @@ class LiveFramePreview(SubtitlePreviewWidget):
         
         self._selected_index = 1
         self._is_crop_mode = False
+        self._is_mask_mode = False
+        self._mask_handle = None
+        self._mask_start_geom = None
         self._show_guides = True
         self._override_text: str | None = None
         self._override_cue: dict | None = None
@@ -809,6 +813,15 @@ class LiveFramePreview(SubtitlePreviewWidget):
 
     def set_crop_mode(self, enabled: bool):
         self._is_crop_mode = enabled
+        if enabled:
+            self._is_mask_mode = False
+        self._active_drag = None
+        self.update()
+
+    def set_mask_mode(self, enabled: bool):
+        self._is_mask_mode = bool(enabled)
+        if self._is_mask_mode:
+            self._is_crop_mode = False
         self._active_drag = None
         self.update()
 
@@ -997,6 +1010,22 @@ class LiveFramePreview(SubtitlePreviewWidget):
             self.colorPicked.emit(self._eyedropper_active, px_color.name())
             self.set_eyedropper_active(0)
             self.update()
+            return
+
+        # 0. Check Mask Edit Mode click interaction
+        if self._is_mask_mode:
+            active_rect = self._layer_rects.get(self._selected_index)
+            if active_rect and 1 <= self._selected_index <= len(self._logo_layers):
+                cfg = self._logo_layers[self._selected_index - 1]
+                lmask = getattr(cfg, "mask", None)
+                if lmask is not None and lmask.is_active():
+                    from ui.mask_preview_utils import hit_test_mask_handle
+                    mh = hit_test_mask_handle(pos, active_rect, lmask)
+                    if mh:
+                        self._active_drag = "mask"
+                        self._mask_handle = mh
+                        self._start_mouse = pos
+                        self._mask_start_geom = (lmask.cx, lmask.cy, lmask.rx, lmask.ry)
             return
 
         # 1. Check Crop Mode click interaction
@@ -1272,12 +1301,29 @@ class LiveFramePreview(SubtitlePreviewWidget):
 
             self.layerCropped.emit(self._selected_index, cfg.crop_t, cfg.crop_b, cfg.crop_l, cfg.crop_r)
             self.update()
+        elif self._active_drag == "mask" and self._mask_handle and self._mask_start_geom is not None:
+            active_rect = self._layer_rects.get(self._selected_index)
+            if active_rect and 1 <= self._selected_index <= len(self._logo_layers):
+                cfg = self._logo_layers[self._selected_index - 1]
+                lmask = getattr(cfg, "mask", None)
+                if lmask is not None:
+                    from ui.mask_preview_utils import compute_dragged_mask_geometry
+                    dx_px = pos.x() - self._start_mouse.x()
+                    dy_px = pos.y() - self._start_mouse.y()
+                    cx, cy, rx, ry = compute_dragged_mask_geometry(
+                        self._mask_handle, dx_px, dy_px, active_rect, self._mask_start_geom
+                    )
+                    lmask.cx, lmask.cy, lmask.rx, lmask.ry = cx, cy, rx, ry
+                    self.layerMaskChanged.emit(self._selected_index, cx, cy, rx, ry)
+                    self.update()
 
     def mouseReleaseEvent(self, event):
         was_sub = self._active_drag == "subtitle"
         self._active_drag = None
         self._resize_handle = None
         self._crop_handle = None
+        self._mask_handle = None
+        self._mask_start_geom = None
         self.setCursor(Qt.CursorShape.ArrowCursor)
         if was_sub:
             self.update()
@@ -1300,6 +1346,18 @@ class LiveFramePreview(SubtitlePreviewWidget):
     def _update_cursor(self, pos: QPoint):
         if hasattr(self, "_eyedropper_active") and self._eyedropper_active > 0:
             self.setCursor(Qt.CursorShape.CrossCursor)
+            return
+
+        if self._is_mask_mode:
+            active_rect = self._layer_rects.get(self._selected_index)
+            if active_rect and 1 <= self._selected_index <= len(self._logo_layers):
+                cfg = self._logo_layers[self._selected_index - 1]
+                lmask = getattr(cfg, "mask", None)
+                if lmask is not None and lmask.is_active():
+                    from ui.mask_preview_utils import cursor_for_mask_handle, hit_test_mask_handle
+                    self.setCursor(cursor_for_mask_handle(hit_test_mask_handle(pos, active_rect, lmask)))
+                else:
+                    self.setCursor(Qt.CursorShape.ArrowCursor)
             return
 
         if self._is_crop_mode:
@@ -1459,7 +1517,18 @@ class LiveFramePreview(SubtitlePreviewWidget):
                     else:
                         src_t = src_b = 0
                     source_rect = QRect(src_l, src_t, max(1, lw - src_l - src_r), max(1, lh - src_t - src_b))
-                    p.drawImage(cropped_rect, img, source_rect)
+                    layer_mask = getattr(layer, "mask", None)
+                    if layer_mask is not None and hasattr(layer_mask, "is_active") and layer_mask.is_active():
+                        from ui.mask_preview_utils import apply_mask_to_qimage
+
+                        _th = float(getattr(self, "_ws_h", 720) or 720)
+                        _layer_th = max(2.0, _th * (cropped_rect.height() / max(1.0, float(vh))))
+                        masked_img = apply_mask_to_qimage(
+                            img, layer_mask, source_rect=source_rect, target_layer_h=_layer_th
+                        )
+                        p.drawImage(cropped_rect, masked_img)
+                    else:
+                        p.drawImage(cropped_rect, img, source_rect)
                     p.restore()
             else:
                 p.fillRect(
@@ -1482,7 +1551,7 @@ class LiveFramePreview(SubtitlePreviewWidget):
             p.restore()
             
         active_rect = self._layer_rects.get(self._selected_index)
-        if self._show_guides and active_rect and not active_rect.isEmpty() and not self._is_crop_mode:
+        if self._show_guides and active_rect and not active_rect.isEmpty() and not self._is_crop_mode and not self._is_mask_mode:
             p.save()
             border_color = colors[self._selected_index][1]
             p.setBrush(QBrush(border_color))
@@ -1498,6 +1567,12 @@ class LiveFramePreview(SubtitlePreviewWidget):
             p.drawRect(active_rect.right() - 3, active_rect.top() + active_rect.height() // 2 - 3, 6, 6)
             p.restore()
             
+        if self._show_guides and self._is_mask_mode and active_rect and not active_rect.isEmpty() and 1 <= self._selected_index <= len(self._logo_layers):
+            _lmask = getattr(self._logo_layers[self._selected_index - 1], "mask", None)
+            if _lmask is not None and hasattr(_lmask, "is_active") and _lmask.is_active():
+                from ui.mask_preview_utils import draw_mask_overlay
+                draw_mask_overlay(p, active_rect, _lmask)
+
         uncropped_rect = self._uncropped_layer_rects.get(self._selected_index)
         if self._is_crop_mode and uncropped_rect:
             p.save()

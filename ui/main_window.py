@@ -1427,6 +1427,7 @@ class MainWindow(QMainWindow):
             ctrl.changed.connect(self._on_logo_settings_changed)
             ctrl.eyedropperRequested.connect(self._on_logo_eyedropper_requested)
             ctrl.cropModeToggled.connect(self._on_logo_crop_toggled)
+            ctrl.maskModeToggled.connect(self._on_logo_mask_toggled)
             self.logo_layers.append(ctrl)
             self.layer_tab_widget.addTab(ctrl, f"L{i}")
             self.layer_tab_widget.setTabToolTip(i - 1, f"Layer {i}")
@@ -1446,6 +1447,7 @@ class MainWindow(QMainWindow):
             widget = VideoLayerConfigWidget(i)
             widget.changed.connect(self._on_video_layer_changed)
             widget.cropModeToggled.connect(self._on_video_layer_crop_toggled)
+            widget.maskModeToggled.connect(self._on_video_layer_mask_toggled)
             widget.eyedropperRequested.connect(self._on_eyedropper_requested)
             self.video_layer_widgets.append(widget)
             self.video_tab_widget.addTab(widget, f"L{i}")
@@ -1702,6 +1704,7 @@ class MainWindow(QMainWindow):
         self.preview_widget.layerMoved.connect(self._on_logo_preview_layer_moved)
         self.preview_widget.layerResized.connect(self._on_logo_preview_layer_resized)
         self.preview_widget.layerCropped.connect(self._on_logo_preview_layer_cropped)
+        self.preview_widget.layerMaskChanged.connect(self._on_logo_preview_layer_mask_changed)
         self.preview_widget.bgZoomChanged.connect(self._on_preview_bg_zoom_changed)
         self.preview_widget.setMinimumHeight(240)
         self.preview_widget.setSizePolicy(
@@ -1788,6 +1791,7 @@ class MainWindow(QMainWindow):
         self.video_layout_preview.layerMoved.connect(self._on_preview_layer_moved)
         self.video_layout_preview.layerResized.connect(self._on_preview_layer_resized)
         self.video_layout_preview.layerCropped.connect(self._on_preview_layer_cropped)
+        self.video_layout_preview.layerMaskChanged.connect(self._on_preview_layer_mask_changed)
         self.video_layout_preview.colorPicked.connect(self._on_preview_color_picked)
         self.video_layout_preview.bgZoomChanged.connect(self._on_preview_bg_zoom_changed)
         vid_view_lay.addWidget(self.video_layout_preview)
@@ -2788,6 +2792,18 @@ class MainWindow(QMainWindow):
                     ctrl.spn_luma_softness.setValue(s.get(f"logo_luma_softness_{layer_num}", 0.05))
                     ctrl.luma_params_frame.setVisible(ctrl.chk_luma_enabled.isChecked())
                     ctrl.color_panel.set_config(s.get(f"logo_color_grade_{layer_num}"))
+                    from core.video_processor import LayerMaskConfig
+                    _lm = LayerMaskConfig.from_dict(s.get(f"logo_mask_{layer_num}"))
+                    ctrl.chk_mask_enabled.setChecked(_lm.enabled)
+                    ctrl.btn_mask_ellipse.setChecked(_lm.enabled and _lm.shape != "rect")
+                    ctrl.btn_mask_rect.setChecked(_lm.enabled and _lm.shape == "rect")
+                    ctrl.set_mask_geometry(_lm.cx, _lm.cy, _lm.rx, _lm.ry)
+                    ctrl.spn_mask_feather.setValue(_lm.feather)
+                    ctrl.spn_mask_opacity.setValue(_lm.mask_opacity)
+                    ctrl.spn_mask_expansion.setValue(_lm.expansion)
+                    ctrl.chk_mask_inverted.setChecked(_lm.inverted)
+                    ctrl.mask_params_frame.setVisible(_lm.enabled)
+                    ctrl.set_mask_mode_checked(False)
                 finally:
                     ctrl._loading = False
                 ctrl._update_speed_visibility()
@@ -2836,6 +2852,18 @@ class MainWindow(QMainWindow):
                     widget.spn_luma_softness.setValue(s.get(f"vlayer_luma_softness_{layer_num}", 0.05))
                     widget.luma_params_frame.setVisible(widget.chk_luma_enabled.isChecked())
                     widget.color_panel.set_config(s.get(f"vlayer_color_grade_{layer_num}"))
+                    from core.video_processor import LayerMaskConfig
+                    _vm = LayerMaskConfig.from_dict(s.get(f"vlayer_mask_{layer_num}"))
+                    widget.chk_mask_enabled.setChecked(_vm.enabled)
+                    widget.btn_mask_ellipse.setChecked(_vm.enabled and _vm.shape != "rect")
+                    widget.btn_mask_rect.setChecked(_vm.enabled and _vm.shape == "rect")
+                    widget.set_mask_geometry(_vm.cx, _vm.cy, _vm.rx, _vm.ry)
+                    widget.spn_mask_feather.setValue(_vm.feather)
+                    widget.spn_mask_opacity.setValue(_vm.mask_opacity)
+                    widget.spn_mask_expansion.setValue(_vm.expansion)
+                    widget.chk_mask_inverted.setChecked(_vm.inverted)
+                    widget.mask_params_frame.setVisible(_vm.enabled)
+                    widget.set_mask_mode_checked(False)
                 finally:
                     widget._loading = False
                 widget._update_speed_visibility()
@@ -2870,10 +2898,14 @@ class MainWindow(QMainWindow):
                 _vi = self.video_tab_widget.currentIndex()
                 if 0 <= _vi < len(self.video_layer_widgets):
                     self.video_layout_preview.set_crop_mode(self.video_layer_widgets[_vi].btn_crop_mode.isChecked())
+                    if hasattr(self.video_layout_preview, "set_mask_mode"):
+                        self.video_layout_preview.set_mask_mode(False)
             if hasattr(self, "preview_widget") and self.logo_layers:
                 _li = self.layer_tab_widget.currentIndex()
                 if 0 <= _li < len(self.logo_layers) and hasattr(self.preview_widget, "set_crop_mode"):
                     self.preview_widget.set_crop_mode(self.logo_layers[_li].btn_crop_mode.isChecked())
+                    if hasattr(self.preview_widget, "set_mask_mode"):
+                        self.preview_widget.set_mask_mode(False)
 
             # Auto-scan if files already set
             if self.pick_audio.selected_files() and self.pick_srt.selected_files():
@@ -3036,6 +3068,7 @@ class MainWindow(QMainWindow):
             settings_dict[f"logo_luma_tolerance_{layer_num}"] = ctrl.spn_luma_tolerance.value()
             settings_dict[f"logo_luma_softness_{layer_num}"] = ctrl.spn_luma_softness.value()
             settings_dict[f"logo_color_grade_{layer_num}"] = ctrl.color_panel.get_config().to_dict()
+            settings_dict[f"logo_mask_{layer_num}"] = cfg_obj.mask.to_dict() if cfg_obj.mask else {}
 
         # Save Edit Video layers (5 layers)
         for idx, widget in enumerate(self.video_layer_widgets):
@@ -3068,6 +3101,7 @@ class MainWindow(QMainWindow):
             settings_dict[f"vlayer_luma_tolerance_{layer_num}"] = widget.spn_luma_tolerance.value()
             settings_dict[f"vlayer_luma_softness_{layer_num}"] = widget.spn_luma_softness.value()
             settings_dict[f"vlayer_color_grade_{layer_num}"] = widget.color_panel.get_config().to_dict()
+            settings_dict[f"vlayer_mask_{layer_num}"] = cfg_obj.mask.to_dict() if cfg_obj.mask else {}
 
         # Collect unchecked audio files from pair_table
         unchecked_audio_files = []
@@ -4189,6 +4223,28 @@ class MainWindow(QMainWindow):
         preview.select_layer(index + 1)
         if 0 <= index < len(layers):
             preview.set_crop_mode(layers[index].btn_crop_mode.isChecked())
+            if hasattr(preview, "set_mask_mode"):
+                preview.set_mask_mode(
+                    layers[index].btn_mask_mode.isChecked() and layers[index].chk_mask_enabled.isChecked()
+                )
+
+    def _sync_layer_mask_toggle(self, tab_widget, layers, preview, enabled: bool):
+        sender_widget = self.sender()
+        if not sender_widget:
+            return
+        current_idx = tab_widget.currentIndex()
+        if 0 <= current_idx < len(layers) and sender_widget == layers[current_idx]:
+            if hasattr(preview, "set_mask_mode"):
+                preview.set_mask_mode(enabled and sender_widget.chk_mask_enabled.isChecked())
+        for widget in layers:
+            if widget != sender_widget and widget.btn_mask_mode.isChecked():
+                widget.set_mask_mode_checked(False)
+                widget._refresh_section_badges()
+
+    def _apply_layer_mask_changed(self, layers, index: int, cx: float, cy: float, rx: float, ry: float, on_changed):
+        if 1 <= index <= len(layers):
+            layers[index - 1].set_mask_geometry(cx, cy, rx, ry)
+            on_changed()
 
     def _sync_layer_crop_toggle(self, tab_widget, layers, preview, enabled: bool, reset_text: str | None = None):
         sender_widget = self.sender()
@@ -4236,6 +4292,14 @@ class MainWindow(QMainWindow):
             enabled, reset_text="Bật Crop Mode",
         )
 
+    def _on_video_layer_mask_toggled(self, enabled: bool):
+        self._sync_layer_mask_toggle(
+            self.video_tab_widget, self.video_layer_widgets, self.video_layout_preview, enabled,
+        )
+
+    def _on_preview_layer_mask_changed(self, index: int, cx: float, cy: float, rx: float, ry: float):
+        self._apply_layer_mask_changed(self.video_layer_widgets, index, cx, cy, rx, ry, self._on_video_layer_changed)
+
     # ---- Logo layer preview slots ----
 
     def _on_logo_eyedropper_requested(self, layer_num: int):
@@ -4264,6 +4328,14 @@ class MainWindow(QMainWindow):
         self._sync_layer_crop_toggle(
             self.layer_tab_widget, self.logo_layers, self.preview_widget, enabled,
         )
+
+    def _on_logo_mask_toggled(self, enabled: bool):
+        self._sync_layer_mask_toggle(
+            self.layer_tab_widget, self.logo_layers, self.preview_widget, enabled,
+        )
+
+    def _on_logo_preview_layer_mask_changed(self, index: int, cx: float, cy: float, rx: float, ry: float):
+        self._apply_layer_mask_changed(self.logo_layers, index, cx, cy, rx, ry, self._on_logo_settings_changed)
 
     def _pair_select_all(self):
         for row in range(self.pair_table.rowCount()):
