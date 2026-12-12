@@ -75,13 +75,13 @@ def apply_to_render_config(config, info) -> Entitlements:
     """
     ent = Entitlements.from_license(info)
 
-    # GPU / NVENC gating -------------------------------------------------
+    # GPU / Hardware encoder gating (NVENC / QSV / AMF) ------------------
     if not ent.gpu:
         config.use_gpu = False
-        codec = str(getattr(config, "codec", "") or "")
-        if "nvenc" in codec:
+        codec = str(getattr(config, "codec", "") or "").lower()
+        if any(tag in codec for tag in ("nvenc", "_qsv", "_amf")):
             # Forced onto CPU by the licence -> use x264 (much faster than CPU
-            # HEVC). An explicit libx265 pick is left untouched.
+            # HEVC/AV1). An explicit libx265 pick is left untouched.
             config.codec = "libx264"
 
     # Background & per-layer colour grade gating (Pro) ------------------

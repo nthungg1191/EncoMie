@@ -9,11 +9,14 @@ Handles:
 import os
 import re
 import sys
+import copy
 import json
+import time
 import queue
 import shutil
 import struct
 import random
+import hashlib
 import logging
 import tempfile
 import threading
@@ -312,6 +315,8 @@ class RenderConfig:
     layers: list[ImageLayerConfig] = field(default_factory=lambda: [ImageLayerConfig() for _ in range(5)])
     fps: str = "30"   # exact ffmpeg -r arg, e.g. "30" or "24000/1001"
     max_concurrent_renders: int = 2
+    ultra_turbo: bool = False
+    batch_cache_dir: Optional[str] = None  # runtime-only shared cache across batch/chunks
 
     def __post_init__(self):
         if self.subtitle_style is None:
@@ -1778,6 +1783,631 @@ def _build_subtitle_filter(srt_path: str, style: SubtitleStyle, video_w: int = 1
 # FFmpeg render command builder
 # ---------------------------------------------------------------------------
 
+_STALE_TEMP_CLEANED = False
+_STALE_TEMP_LOCK = threading.Lock()
+
+
+def cleanup_stale_temp_dirs(max_age_sec: float = 86400.0) -> int:
+    """Remove orphaned encomie_sub_* / encomie_batch_cache_* temp directories older than max_age_sec."""
+    removed = 0
+    try:
+        tmp_root = Path(tempfile.gettempdir())
+        cutoff = time.time() - max_age_sec
+        for entry in tmp_root.iterdir():
+            if not (entry.name.startswith("encomie_sub_") or entry.name.startswith("encomie_batch_cache_")):
+                continue
+            try:
+                if entry.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(entry)):
+                    continue
+                st = entry.lstat()
+                if not entry.is_dir():
+                    continue
+                if st.st_mtime < cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    removed += 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return removed
+
+
+def _can_stream_copy_audio(audio_path: str) -> bool:
+    """Return True if audio_path is an ISO-BMFF .m4a AAC file safe for -c:a copy into MP4."""
+    if not audio_path or not os.path.exists(audio_path):
+        return False
+    if Path(audio_path).suffix.lower() != ".m4a":
+        return False
+    try:
+        data = _probe_media_cached(audio_path)
+    except Exception:
+        return False
+    if not data:
+        return False
+    for st in data.get("streams", []):
+        if st.get("codec_type") == "audio":
+            return str(st.get("codec_name", "")).lower() == "aac"
+    return False
+
+
+def _build_video_encoder_flags(vcodec: str, use_gpu: bool, cpu: dict) -> tuple[list[str], list[str]]:
+    """Return (quality_flags, preset_flags) tuned for NVENC, Intel QSV, AMD AMF, or CPU."""
+    vc = str(vcodec or "").lower()
+    if use_gpu and "nvenc" in vc:
+        if cpu.get("surfaces_override"):
+            surfaces = str(cpu["surfaces_override"])
+        else:
+            surfaces = "24" if cpu.get("mode") in ("ultra_turbo", "turbo") else "12"
+        # Calibrated CQ so VBR output size stays lean (~same as legacy -qp 23)
+        # while keeping the higher NVENC throughput: AV1 uses a wider 0-63 CQ scale.
+        cq_val = "30" if "av1" in vc else "26"
+        quality_flags = ["-rc", "vbr", "-cq", cq_val, "-b:v", "0", "-surfaces", surfaces]
+        preset_flags = ["-preset", "p4"]
+    elif use_gpu and "_qsv" in vc:
+        quality_flags = ["-global_quality", "23"]
+        preset_flags = ["-preset", "veryfast"]
+    elif use_gpu and "_amf" in vc:
+        quality_flags = ["-rc", "cqp", "-qp_i", "23", "-qp_p", "23"]
+        preset_flags = ["-quality", "speed"]
+    else:
+        quality_flags = ["-crf", "23"]
+        preset_flags = ["-preset", "veryfast" if vc == "libx264" else "fast"]
+    return quality_flags, preset_flags
+
+
+def _is_video_path(path: str) -> bool:
+    return Path(path).suffix.lower() in VIDEO_EXTENSIONS
+
+
+def _build_layer_filter_spec(
+    layer,
+    resolved_path: str,
+    *,
+    target_w: int,
+    target_h: int,
+    is_edit_sub: bool,
+    fps_str: str,
+    target_fps_num: float,
+    temp_dir: Optional[Path],
+) -> tuple[str, str, bool]:
+    """Compute (filter_chain_without_input_pad, overlay_pos_expr, needs_alpha) for a layer."""
+    speed_val = getattr(layer, "speed", 100)
+    layer_speed_factor = (speed_val / 100.0) if (speed_val != 100 and speed_val > 0) else 1.0
+    if speed_val != 100 and speed_val > 0:
+        pts_filter = f"setpts=(PTS-STARTPTS)/{layer_speed_factor:.3f},"
+    else:
+        pts_filter = "setpts=PTS-STARTPTS,"
+
+    layer_fps_filter = ""
+    if _is_video_path(resolved_path):
+        layer_src_fps = probe_fps(resolved_path)
+        layer_eff_fps = layer_src_fps * layer_speed_factor
+        if target_fps_num > 0 and fps_str and layer_eff_fps > target_fps_num * 1.05:
+            layer_fps_filter = f"fps={fps_str},"
+
+    chroma_filter = ""
+    if getattr(layer, "chroma_key_enabled", False):
+        sim = getattr(layer, "chroma_key_similarity", 0.38)
+        blend = getattr(layer, "chroma_key_blend", 0.08)
+        color_val = getattr(layer, "chroma_key_color", "#00FF00")
+        color_hex = color_val.replace("#", "0x")
+        chroma_filter = f"colorkey={color_hex}:{sim:.2f}:{blend:.2f},"
+
+        spill = getattr(layer, "chroma_key_spill", 0.0)
+        if spill > 0.001:
+            hex_val = color_val.lstrip("#")
+            if len(hex_val) == 6:
+                r_val = int(hex_val[0:2], 16)
+                g_val = int(hex_val[2:4], 16)
+                b_val = int(hex_val[4:6], 16)
+            else:
+                r_val, g_val, b_val = 0, 255, 0
+            spill_type = "green" if g_val >= b_val and g_val >= r_val else ("blue" if b_val >= r_val else "green")
+            chroma_filter += f"despill=type={spill_type}:mix={spill:.2f},"
+
+    luma_filter = ""
+    if not chroma_filter and getattr(layer, "luma_key_enabled", False):
+        lt = max(0.0, min(1.0, getattr(layer, "luma_key_threshold", 0.10)))
+        lo = max(0.0, min(1.0, getattr(layer, "luma_key_tolerance", 0.05)))
+        ls = max(0.0, min(1.0, getattr(layer, "luma_key_softness", 0.05)))
+        luma_filter = f"lumakey=threshold={lt:.3f}:tolerance={lo:.3f}:softness={ls:.3f},"
+
+    lw_orig, lh_orig = probe_resolution(resolved_path)
+
+    if is_edit_sub:
+        ws_w_virt = float(target_w)
+        ws_h_virt = float(target_h)
+    else:
+        ws_w_virt = 400.0
+        ws_h_virt = (400.0 * target_h / target_w) if target_w else 225.0
+
+    crop_t = getattr(layer, "crop_t", 0)
+    crop_b = getattr(layer, "crop_b", 0)
+    crop_l = getattr(layer, "crop_l", 0)
+    crop_r = getattr(layer, "crop_r", 0)
+
+    if layer.size <= 150:
+        max_w_virt = ws_w_virt * (layer.size / 100.0)
+        max_h_virt = ws_h_virt * (layer.size / 100.0)
+        scale_factor_virt = min(max_w_virt / float(lw_orig), max_h_virt / float(lh_orig)) if lw_orig > 0 and lh_orig > 0 else 1.0
+        layer_w_virt = lw_orig * scale_factor_virt
+        layer_h_virt = lh_orig * scale_factor_virt
+    else:
+        layer_w_virt = float(layer.size)
+        layer_h_virt = layer_w_virt * lh_orig / float(lw_orig) if lw_orig > 0 else float(layer.size)
+
+    actual_crop_l = max(0, min(lw_orig - 10, int(lw_orig * (crop_l / float(layer_w_virt))))) if layer_w_virt > 0 else 0
+    actual_crop_r = max(0, min(lw_orig - actual_crop_l - 10, int(lw_orig * (crop_r / float(layer_w_virt))))) if layer_w_virt > 0 else 0
+    actual_crop_t = max(0, min(lh_orig - 10, int(lh_orig * (crop_t / float(layer_h_virt))))) if layer_h_virt > 0 else 0
+    actual_crop_b = max(0, min(lh_orig - actual_crop_t - 10, int(lh_orig * (crop_b / float(layer_h_virt))))) if layer_h_virt > 0 else 0
+
+    crop_filter = ""
+    if actual_crop_t > 0 or actual_crop_b > 0 or actual_crop_l > 0 or actual_crop_r > 0:
+        crop_filter = f"crop=iw-{actual_crop_l}-{actual_crop_r}:ih-{actual_crop_t}-{actual_crop_b}:{actual_crop_l}:{actual_crop_t},"
+
+    cropped_w_virt = max(10.0, layer_w_virt - crop_l - crop_r)
+    pixel_w = int(target_w * (cropped_w_virt / ws_w_virt))
+    pixel_w = max(4, (pixel_w // 2) * 2)
+
+    blur_sigma = getattr(layer, "blur", 0.0)
+    blur_filter = f"gblur=sigma={blur_sigma:.2f}:steps=2," if blur_sigma > 0.001 else ""
+
+    _cg = _build_color_filter(
+        getattr(layer, "color_grade", None),
+        temp_dir=temp_dir,
+        allow_vignette=False,
+    )
+    grade_filter = f"{_cg}," if _cg else ""
+
+    needs_rgba = bool(chroma_filter) or bool(grade_filter)
+    needs_alpha = needs_rgba or bool(luma_filter) or bool(blur_filter) or (layer.opacity < 0.999)
+    if needs_rgba:
+        layer_fmt = "rgba"
+    elif needs_alpha:
+        layer_fmt = "yuva420p"
+    else:
+        layer_fmt = "yuv420p"
+
+    if layer.opacity >= 0.999:
+        opacity_filter = ""
+    elif needs_rgba:
+        opacity_filter = f"colorchannelmixer=aa={layer.opacity:.2f},"
+    else:
+        opacity_filter = f"lut=a='val*{layer.opacity:.2f}',"
+
+    cropped_src_w = max(0, lw_orig - actual_crop_l - actual_crop_r) if lw_orig > 0 else 0
+    if needs_alpha and cropped_src_w > 0 and pixel_w <= cropped_src_w:
+        fmt_scale_filter = f"scale={pixel_w}:-2:flags=fast_bilinear,format={layer_fmt},"
+    else:
+        fmt_scale_filter = f"format={layer_fmt},scale={pixel_w}:-2:flags=fast_bilinear,"
+
+    chain = (
+        f"{crop_filter}{pts_filter}{layer_fps_filter}{fmt_scale_filter}"
+        f"{chroma_filter}{luma_filter}{blur_filter}{grade_filter}{opacity_filter}setsar=1"
+    )
+
+    scale_x = target_w / ws_w_virt
+    scale_y = target_h / ws_h_virt
+    ml = int(layer.margin_l * scale_x)
+    mr = int(layer.margin_r * scale_x)
+    mt = int(layer.margin_t * scale_y)
+    mb = int(layer.margin_b * scale_y)
+
+    layer_w_pixel = int(layer_w_virt * scale_x)
+    layer_h_pixel = int(layer_h_virt * scale_y)
+    crop_l_pixel = int(crop_l * scale_x)
+    crop_t_pixel = int(crop_t * scale_y)
+
+    if layer.position == 4:
+        overlay_pos = f"x=trunc((W-{layer_w_pixel})/2)+trunc(({ml}-{mr})/2)+{crop_l_pixel}:y=trunc((H-{layer_h_pixel})/2)+trunc(({mt}-{mb})/2)+{crop_t_pixel}"
+    elif layer.position == 0:
+        overlay_pos = f"x=W-{layer_w_pixel}-{mr}+{crop_l_pixel}:y=H-{layer_h_pixel}-{mb}+{crop_t_pixel}"
+    elif layer.position == 1:
+        overlay_pos = f"x={ml}+{crop_l_pixel}:y=H-{layer_h_pixel}-{mb}+{crop_t_pixel}"
+    elif layer.position == 2:
+        overlay_pos = f"x=W-{layer_w_pixel}-{mr}+{crop_l_pixel}:y={mt}+{crop_t_pixel}"
+    else:
+        overlay_pos = f"x={ml}+{crop_l_pixel}:y={mt}+{crop_t_pixel}"
+
+    return chain, overlay_pos, needs_alpha
+
+
+def _prebake_static_image_run(
+    run_items: list[tuple[object, str]],
+    *,
+    target_w: int,
+    target_h: int,
+    is_edit_sub: bool,
+    temp_dir: Path,
+    run_idx: int,
+) -> Optional[str]:
+    """Composite >=2 contiguous static image layers into 1 full-frame transparent PNG via 1-frame FFmpeg.
+
+    Returns the baked PNG path on success, or None to fall back to per-layer live overlays.
+    """
+    if len(run_items) < 2:
+        return None
+    out_png = temp_dir / f"baked_static_{run_idx}.png"
+    cmd = [
+        FFMPEG_PATH, "-y",
+        "-f", "lavfi", "-i", f"color=c=black@0.0:s={target_w}x{target_h}:d=1,format=rgba",
+    ]
+    filter_parts: list[str] = ["[0:v]format=rgba[sb_0]"]
+    cur = "sb_0"
+    for i, (layer, resolved_path) in enumerate(run_items):
+        if not os.path.exists(resolved_path):
+            return None
+        cmd.extend(["-i", resolved_path])
+        in_idx = i + 1
+        chain, overlay_pos, _ = _build_layer_filter_spec(
+            layer,
+            resolved_path,
+            target_w=target_w,
+            target_h=target_h,
+            is_edit_sub=is_edit_sub,
+            fps_str="",
+            target_fps_num=0.0,
+            temp_dir=temp_dir,
+        )
+        l_out = f"sl_{i}"
+        nxt = f"sb_{i + 1}"
+        filter_parts.append(f"[{in_idx}:v]{chain},format=rgba[{l_out}]")
+        filter_parts.append(f"[{cur}][{l_out}]overlay={overlay_pos}:format=auto[{nxt}]")
+        cur = nxt
+
+    cmd.extend([
+        "-filter_complex", ";".join(filter_parts),
+        "-map", f"[{cur}]",
+        "-frames:v", "1",
+        "-pix_fmt", "rgba",
+        str(out_png),
+    ])
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=20,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+        if res.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 0:
+            return str(out_png)
+    except Exception as exc:
+        _dbg(f"[prebake] Static image merge failed (falling back): {exc}")
+    return None
+
+
+def _has_disk_headroom(directory: Path, min_free_bytes: int = 1500 * 1024 * 1024) -> bool:
+    """Return True if the filesystem hosting `directory` has at least min_free_bytes free."""
+    try:
+        probe = directory
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        return shutil.disk_usage(str(probe)).free >= min_free_bytes
+    except OSError:
+        return False
+
+
+_PREBAKE_KEY_LOCKS_GUARD = threading.Lock()
+_PREBAKE_KEY_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_prebake_key_lock(cache_key: str) -> threading.Lock:
+    with _PREBAKE_KEY_LOCKS_GUARD:
+        lk = _PREBAKE_KEY_LOCKS.get(cache_key)
+        if lk is None:
+            lk = threading.Lock()
+            _PREBAKE_KEY_LOCKS[cache_key] = lk
+        return lk
+
+
+def _normalize_chain_for_cache_key(chain: str, layer) -> str:
+    """Strip dynamic temp .cube paths from chain and replace with stable color_grade signature."""
+    cg = getattr(layer, "color_grade", None)
+    cg_sig = ""
+    if cg is not None:
+        try:
+            cg_sig = json.dumps(
+                cg.to_dict() if hasattr(cg, "to_dict") else vars(cg),
+                sort_keys=True,
+                default=str,
+            )
+        except Exception:
+            cg_sig = repr(cg)
+    # Replace lut3d=file='...' with stable token so different temp_dir paths hit the same cache
+    norm = re.sub(r"lut3d=file='[^']*'", f"lut3d=<{cg_sig}>", chain)
+    return norm
+
+
+def _prebake_short_loop_layer(
+    layer,
+    resolved_path: str,
+    *,
+    chain: str,
+    needs_alpha: bool,
+    target_fps_num: float,
+    fps_str: str,
+    expected_out_duration: float,
+    use_gpu: bool,
+    vcodec: str,
+    cache_dir: Path,
+    layer_idx: int,
+) -> Optional[str]:
+    """Pre-bake 1 loop cycle of a short filtered video overlay (opaque OR alpha) into a cached clip.
+
+    Only activates when:
+      - source duration is between 0.5s and 45s (alpha) / 60s (opaque),
+      - expected output duration loops the clip >= 3x,
+      - cache_dir has >= 1.5 GB free headroom.
+    Uses lossless FFV1 yuva420p (.mkv, -level 3 -slices 4) for alpha loops so FFmpeg
+    decodes multi-threaded straight into YUVA420P without per-frame colorkey/despill/scale.
+    Thread-safe & atomic so parallel chunks and batch jobs share the exact same cached file.
+    """
+    if expected_out_duration <= 0 or not _has_disk_headroom(cache_dir):
+        return None
+    try:
+        src_dur = probe_duration(resolved_path)
+    except Exception:
+        return None
+    max_src_dur = 45.0 if needs_alpha else 60.0
+    if not (0.5 <= src_dur <= max_src_dur):
+        return None
+    speed_val = getattr(layer, "speed", 100)
+    speed_factor = (speed_val / 100.0) if (speed_val != 100 and speed_val > 0) else 1.0
+    eff_loop_dur = src_dur / speed_factor
+    if eff_loop_dur <= 0 or expected_out_duration < eff_loop_dur * 3.0:
+        return None
+
+    try:
+        st = os.stat(resolved_path)
+        file_sig = f"{os.path.abspath(resolved_path)}|{st.st_size}|{st.st_mtime_ns}"
+    except OSError:
+        file_sig = os.path.abspath(resolved_path)
+
+    use_nvenc = (not needs_alpha) and use_gpu and "nvenc" in str(vcodec or "").lower()
+    norm_chain = _normalize_chain_for_cache_key(chain, layer)
+    key_raw = f"{file_sig}|{norm_chain}|{fps_str}|{int(needs_alpha)}|{int(use_nvenc)}"
+    cache_key = hashlib.sha256(key_raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    if needs_alpha:
+        out_path = cache_dir / f"baked_alpha_{cache_key}.mkv"
+        enc_flags = ["-c:v", "ffv1", "-level", "3", "-slices", "4", "-pix_fmt", "yuva420p"]
+    else:
+        out_path = cache_dir / f"baked_opaque_{cache_key}.mp4"
+        enc_flags = (
+            ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "18", "-b:v", "0", "-pix_fmt", "yuv420p"]
+            if use_nvenc
+            else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p"]
+        )
+
+    # Fast path: already baked by another chunk or earlier batch job
+    if out_path.is_file() and out_path.stat().st_size > 0:
+        return str(out_path)
+
+    key_lock = _get_prebake_key_lock(cache_key)
+    with key_lock:
+        if out_path.is_file() and out_path.stat().st_size > 0:
+            return str(out_path)
+        tmp_path = cache_dir / f".tmp_{os.getpid()}_{threading.get_ident()}_{out_path.name}"
+        cmd = [
+            FFMPEG_PATH, "-y",
+            "-i", resolved_path,
+            "-vf", chain,
+            "-an",
+            *enc_flags,
+        ]
+        if target_fps_num > 0 and fps_str:
+            cmd.extend(["-r", fps_str])
+        cmd.append(str(tmp_path))
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=120,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+            if res.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+                os.replace(tmp_path, out_path)
+                return str(out_path)
+        except Exception as exc:
+            _dbg(f"[prebake] Short loop pre-bake failed (falling back): {exc}")
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+    return None
+
+
+def _probe_video_codec(path: str) -> str:
+    """Return lowercase video codec name (e.g. 'h264', 'hevc', 'av1') via cached ffprobe."""
+    if not path or not os.path.exists(path):
+        return ""
+    data = _probe_media_cached(path)
+    if not data:
+        return ""
+    for st in data.get("streams", []):
+        if st.get("codec_type") == "video":
+            return str(st.get("codec_name") or "").lower()
+    return ""
+
+
+def _try_build_vulkan_bg_pipeline(
+    bg_video: str,
+    *,
+    config: RenderConfig,
+    target_w: int,
+    target_h: int,
+    bg_w: int,
+    bg_h: int,
+    zoom_factor: float,
+    speed_factor: float,
+    pts_expr: str,
+    fps_str: str,
+    target_fps_num: float,
+    bg_eff_fps: float,
+    bg_blur: float,
+    temp_dir: Optional[Path],
+) -> Optional[tuple[list[str], list[str], list[str]]]:
+    """Return (pre_cmd_args, bg_hw_input_args, vf_parts) for Vulkan GPU BG pipeline, or None.
+
+    Automatically enables hardware Vulkan decode + libplacebo (scale/contain + 3D LUT) +
+    gblur_vulkan on supported GPUs when config.use_gpu is True and a GPU-heavy BG op is active.
+    Falls back cleanly to None (CPU pipeline) on unsupported GPUs, Free CPU mode, or exotic codecs.
+    """
+    if not config.use_gpu:
+        return None
+    if abs(zoom_factor - 1.0) >= 0.001:
+        return None
+
+    from utils.gpu_detect import has_vulkan_libplacebo
+    if not has_vulkan_libplacebo(FFMPEG_PATH):
+        return None
+
+    vcodec_in = _probe_video_codec(bg_video)
+    if vcodec_in not in ("h264", "hevc", "av1"):
+        return None
+
+    cg = getattr(config, "bg_color_grade", None)
+    has_cg = bool(cg and cg.is_active())
+    cube_path_esc = ""
+    curve_frag = ""
+    vignette_frag = ""
+    if has_cg:
+        from core.color_lut import has_any_curve, has_vignette, is_basic_default, vignette_angle_rad, write_cube_lut
+        from core.curves import bake_points, format_points, is_identity
+        if is_basic_default(cg):
+            if has_any_curve(cg):
+                parts = [
+                    f"{ch}='{format_points(bake_points(pts))}'"
+                    for ch, pts in cg._channels()
+                    if not is_identity(pts)
+                ]
+                if parts:
+                    curve_frag = "curves=interp=pchip:" + ":".join(parts)
+        else:
+            lut_dir = Path(temp_dir) if temp_dir is not None else (Path(tempfile.gettempdir()) / "encomie_luts")
+            cube_path = write_cube_lut(cg, lut_dir, size=17)
+            cube_path_esc = _escape_ffmpeg_filter_path(str(cube_path))
+        if has_vignette(cg):
+            angle = vignette_angle_rad(
+                cg.vignette_amount,
+                cg.vignette_midpoint,
+                getattr(cg, "vignette_feather", 75.0),
+            )
+            if angle > 0.001:
+                vignette_frag = f"vignette=angle={angle:.4f}:eval=init"
+
+    is_highres = (bg_w > target_w) or (bg_h > target_h)
+    needs_gpu_op = bool(cube_path_esc) or (bg_blur > 0.001) or is_highres
+    if not needs_gpu_op:
+        return None
+
+    lp_opts = [f"w={target_w}", f"h={target_h}", "fit_mode=contain"]
+    if cube_path_esc:
+        lp_opts.append(f"lut='{cube_path_esc}'")
+        lp_opts.append("lut_type=normalized")
+    lp_opts.append("format=yuv420p")
+
+    vf_parts = [f"libplacebo={':'.join(lp_opts)}"]
+    if bg_blur > 0.001:
+        vf_parts.append(f"gblur_vulkan=sigma={bg_blur:.2f}")
+    vf_parts.extend(["hwdownload", "format=yuv420p"])
+
+    if abs(speed_factor - 1.0) >= 0.001 and pts_expr:
+        vf_parts.append(f"setpts={pts_expr}")
+    if target_fps_num > 0 and fps_str and bg_eff_fps > target_fps_num * 1.05:
+        vf_parts.append(f"fps={fps_str}")
+    if curve_frag:
+        vf_parts.append(curve_frag)
+    if vignette_frag:
+        vf_parts.append(vignette_frag)
+
+    pre_args = ["-init_hw_device", "vulkan=vk:0", "-filter_hw_device", "vk"]
+    bg_hw_args = ["-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan"]
+    return pre_args, bg_hw_args, vf_parts
+
+
+def _prebake_short_opaque_loop_layer(
+    layer,
+    resolved_path: str,
+    *,
+    chain: str,
+    target_fps_num: float,
+    fps_str: str,
+    expected_out_duration: float,
+    use_gpu: bool,
+    vcodec: str,
+    temp_dir: Path,
+    layer_idx: int,
+) -> Optional[str]:
+    """Backwards-compatible wrapper for opaque short-loop pre-bake."""
+    return _prebake_short_loop_layer(
+        layer,
+        resolved_path,
+        chain=chain,
+        needs_alpha=False,
+        target_fps_num=target_fps_num,
+        fps_str=fps_str,
+        expected_out_duration=expected_out_duration,
+        use_gpu=use_gpu,
+        vcodec=vcodec,
+        cache_dir=temp_dir,
+        layer_idx=layer_idx,
+    )
+
+
+def _optimize_active_layers_with_prebake(
+    active_layers: list[tuple[object, str]],
+    *,
+    target_w: int,
+    target_h: int,
+    is_edit_sub: bool,
+    temp_dir: Optional[Path],
+) -> list[tuple[object, str, bool]]:
+    """Collapse contiguous runs of >=2 static image layers into 1 pre-baked fullscreen PNG.
+
+    Returns list of (layer, resolved_path, is_prebaked_fullscreen_png).
+    """
+    if temp_dir is None or len(active_layers) < 2:
+        return [(layer, path, False) for layer, path in active_layers]
+
+    result: list[tuple[object, str, bool]] = []
+    i = 0
+    run_idx = 0
+    n = len(active_layers)
+    while i < n:
+        layer, path = active_layers[i]
+        if _is_video_path(path):
+            result.append((layer, path, False))
+            i += 1
+            continue
+        # Gather contiguous static image layers to preserve z-order
+        j = i
+        while j < n and not _is_video_path(active_layers[j][1]):
+            j += 1
+        run = active_layers[i:j]
+        if len(run) >= 2:
+            baked = _prebake_static_image_run(
+                run,
+                target_w=target_w,
+                target_h=target_h,
+                is_edit_sub=is_edit_sub,
+                temp_dir=temp_dir,
+                run_idx=run_idx,
+            )
+            run_idx += 1
+            if baked is not None:
+                result.append((ImageLayerConfig(enabled=True, path=baked, position=3, size=100, opacity=1.0), baked, True))
+                i = j
+                continue
+        for item_layer, item_path in run:
+            result.append((item_layer, item_path, False))
+        i = j
+    return result
+
+
 def build_ffmpeg_cmd(
     bg_video: str,
     bg_start: float,
@@ -1790,6 +2420,10 @@ def build_ffmpeg_cmd(
     cpu: Optional[dict] = None,
     use_hwaccel_decode: Optional[bool] = None,
     temp_dir: Optional[Path] = None,
+    faststart: bool = True,
+    video_only: bool = False,
+    chunk_start_offset: float = 0.0,
+    chunk_frame_count: int = 0,
 ) -> list[str]:
     speed_factor = slow_pct / 100.0
     pts_expr = f"PTS/{speed_factor:.4f}"
@@ -1895,7 +2529,8 @@ def build_ffmpeg_cmd(
     # one here if the caller didn't pass it.
     if cpu is None:
         from core.render_coord import cpu_plan
-        cpu = cpu_plan(getattr(config, "max_concurrent_renders", 2))
+        ut = bool(getattr(config, "ultra_turbo", False))
+        cpu = cpu_plan(1 if ut else getattr(config, "max_concurrent_renders", 2), ultra_turbo=ut)
     filter_threads = cpu["filter_threads"]
     encoder_threads = cpu["encoder_threads"]
     base_decoder_threads = cpu.get("decoder_threads", encoder_threads)
@@ -1910,289 +2545,205 @@ def build_ffmpeg_cmd(
     hw_decode = False if use_hwaccel_decode is None else bool(use_hwaccel_decode)
     video_decoder_threads = 1 if hw_decode else max(1, int(base_decoder_threads))
 
-    # thread_queue_size is jitter-absorption between the decode thread and the
-    # filter graph, not a throughput knob. 384 cuts per-input packet buffer RAM
-    # to ~1/3 while avoiding queue blocking on local files.
-    TQ = "384"
-    if hw_decode:
+    is_edit_sub = bool(config.srt_folder)
+    fps_str = "".join(str(fps_val).split()) if fps_val not in (None, "") else ""
+    target_fps_num = _parse_target_fps(fps_str)
+    expected_out_duration = bg_segment_duration / speed_factor if speed_factor > 0 else bg_segment_duration
+
+    # Phase 2: collapse contiguous runs of >=2 static image layers into 1 pre-baked fullscreen PNG
+    optimized_layers = _optimize_active_layers_with_prebake(
+        active_layers,
+        target_w=int(w),
+        target_h=int(h),
+        is_edit_sub=is_edit_sub,
+        temp_dir=temp_dir,
+    )
+
+    # Pre-compute layer filter specs (and optionally pre-bake short looped video overlays: opaque OR alpha)
+    batch_cache_raw = getattr(config, "batch_cache_dir", None)
+    loop_cache_dir = Path(batch_cache_raw) if batch_cache_raw else temp_dir
+    # Tuple: (layer, resolved_path, is_baked_png, chain, overlay_pos, is_baked_loop, is_alpha_baked)
+    layer_specs: list[tuple[object, str, bool, str, str, bool, bool]] = []
+    for idx, (layer, resolved_path, is_baked_png) in enumerate(optimized_layers):
+        if is_baked_png:
+            layer_specs.append((layer, resolved_path, True, "format=yuva420p,setsar=1", "x=0:y=0", False, False))
+            continue
+        chain, overlay_pos, needs_alpha = _build_layer_filter_spec(
+            layer,
+            resolved_path,
+            target_w=int(w),
+            target_h=int(h),
+            is_edit_sub=is_edit_sub,
+            fps_str=fps_str,
+            target_fps_num=target_fps_num,
+            temp_dir=temp_dir,
+        )
+        if loop_cache_dir is not None and _is_video_path(resolved_path):
+            baked_loop = _prebake_short_loop_layer(
+                layer,
+                resolved_path,
+                chain=chain,
+                needs_alpha=needs_alpha,
+                target_fps_num=target_fps_num,
+                fps_str=fps_str,
+                expected_out_duration=expected_out_duration,
+                use_gpu=config.use_gpu,
+                vcodec=vcodec,
+                cache_dir=loop_cache_dir,
+                layer_idx=idx,
+            )
+            if baked_loop is not None:
+                layer_specs.append((layer, baked_loop, False, "setpts=PTS-STARTPTS,setsar=1", overlay_pos, True, needs_alpha))
+                continue
+        layer_specs.append((layer, resolved_path, False, chain, overlay_pos, False, False))
+
+    # Pre-check if Vulkan GPU BG pipeline (libplacebo + gblur_vulkan) can accelerate the BG stream
+    bg_zoom = getattr(config, "bg_zoom", 100.0)
+    zoom_factor = max(0.2, bg_zoom / 100.0)
+    bg_src_fps = probe_fps(bg_video) if os.path.exists(bg_video) else 0.0
+    bg_eff_fps = bg_src_fps * speed_factor
+    bg_w_orig, bg_h_orig = probe_resolution(bg_video) if os.path.exists(bg_video) else (0, 0)
+    target_w_int, target_h_int = int(w), int(h)
+    bg_blur = float(getattr(config, "bg_blur", 0.0) or 0.0)
+
+    vk_bg = (
+        None
+        if use_hwaccel_decode is False
+        else _try_build_vulkan_bg_pipeline(
+            bg_video,
+            config=config,
+            target_w=target_w_int,
+            target_h=target_h_int,
+            bg_w=bg_w_orig,
+            bg_h=bg_h_orig,
+            zoom_factor=zoom_factor,
+            speed_factor=speed_factor,
+            pts_expr=pts_expr,
+            fps_str=fps_str,
+            target_fps_num=target_fps_num,
+            bg_eff_fps=bg_eff_fps,
+            bg_blur=bg_blur,
+            temp_dir=temp_dir,
+        )
+    )
+
+    if vk_bg is not None:
+        vk_pre_args, vk_bg_hw_args, vk_vf_parts = vk_bg
+        cmd.extend(vk_pre_args)
+        cmd.extend(vk_bg_hw_args)
+    elif hw_decode:
         cmd.extend(["-hwaccel", "cuda"])
     cmd.extend([
         "-threads", str(video_decoder_threads),
-        "-thread_queue_size", TQ,
         "-ss", f"{bg_start:.3f}",
         "-t", f"{bg_segment_duration:.3f}",
         "-i", bg_video,
-        "-threads", "1",
-        "-thread_queue_size", TQ,
-        "-i", audio_path,
     ])
-    for _layer, resolved_path in active_layers:
-        is_video = Path(resolved_path).suffix.lower() in VIDEO_EXTENSIONS
+    if not video_only:
+        cmd.extend([
+            "-threads", "1",
+            "-i", audio_path,
+        ])
+    for _layer, resolved_path, _is_baked_png, _chain, _opos, _is_baked_loop, _is_alpha_baked in layer_specs:
+        is_video = _is_video_path(resolved_path)
         if is_video:
-            if hw_decode:
+            if hw_decode and not _is_alpha_baked:
                 cmd.extend(["-hwaccel", "cuda"])
+            layer_seek_args: list[str] = []
+            need_loop = True
+            try:
+                l_dur = probe_duration(resolved_path)
+            except Exception:
+                l_dur = 0.0
+            if _is_baked_loop:
+                l_spd = 1.0
+            else:
+                l_spd_val = getattr(_layer, "speed", 100)
+                l_spd = (l_spd_val / 100.0) if (l_spd_val != 100 and l_spd_val > 0) else 1.0
+            needed_layer_src = (chunk_start_offset + expected_out_duration) * l_spd
+            if l_dur > 0.1 and l_dur >= needed_layer_src:
+                # Source video is already long enough (e.g. 1-hour main clip):
+                # omit -stream_loop -1 so -ss before -i performs instant O(1) keyframe seek!
+                need_loop = False
+                if chunk_start_offset > 0.001:
+                    layer_seek_args = [
+                        "-ss", f"{chunk_start_offset * l_spd:.3f}",
+                        "-t", f"{expected_out_duration * l_spd + 1.5:.3f}",
+                    ]
+            elif chunk_start_offset > 0.001 and l_dur > 0.1:
+                l_off = (chunk_start_offset * l_spd) % l_dur
+                if l_off > 0.05:
+                    # Place -ss BEFORE -stream_loop -1 so FFmpeg fast-seeks cleanly
+                    layer_seek_args = ["-ss", f"{l_off:.3f}"]
             cmd.extend([
                 "-threads", str(video_decoder_threads),
-                "-thread_queue_size", TQ,
-                "-stream_loop", "-1",
-                "-i", resolved_path
+                *layer_seek_args,
+                *(["-stream_loop", "-1"] if need_loop else []),
+                "-i", resolved_path,
             ])
         else:
             cmd.extend([
                 "-threads", "1",
-                "-thread_queue_size", TQ,
-                "-i", resolved_path
+                "-i", resolved_path,
             ])
 
-    if config.use_gpu:
-        # p4 = good quality at practically the same GPU throughput as p1 on
-        # modern NVENC; p1 only helps on very old cards.
-        # -surfaces 8: cap the NVENC surface pool (auto can allocate 20-40
-        # frames of VRAM+host memory); 8 is enough to keep a single-pass
-        # encode pipelined and saves ~30-50 MB per concurrent render.
-        quality_flags = ["-qp", "23", "-surfaces", "8"]
-        preset_flags = ["-preset", "p4"]
+    quality_flags, preset_flags = _build_video_encoder_flags(vcodec, config.use_gpu, cpu)
+
+    if vk_bg is not None:
+        vf_parts = list(vk_vf_parts)
     else:
-        quality_flags = ["-crf", "23"]
-        # x264 handles veryfast well; x265 collapses in quality below ~fast.
-        preset_flags = ["-preset", "veryfast" if vcodec == "libx264" else "fast"]
+        # Sử dụng filter graph CPU tối ưu (bỏ qua setpts / scale / pad khi không cần)
+        vf_parts = []
+        if abs(speed_factor - 1.0) >= 0.001:
+            vf_parts.append(f"setpts={pts_expr}")
 
-    # Sử dụng filter graph CPU tối ưu (bỏ qua setpts / scale / pad khi không cần)
-    bg_zoom = getattr(config, "bg_zoom", 100.0)
-    zoom_factor = max(0.2, bg_zoom / 100.0)
-    fps_str = "".join(str(fps_val).split()) if fps_val not in (None, "") else ""
-    target_fps_num = _parse_target_fps(fps_str)
-    vf_parts = []
-    if abs(speed_factor - 1.0) >= 0.001:
-        vf_parts.append(f"setpts={pts_expr}")
+        if target_fps_num > 0 and fps_str and bg_eff_fps > target_fps_num * 1.05:
+            vf_parts.append(f"fps={fps_str}")
 
-    bg_src_fps = probe_fps(bg_video) if os.path.exists(bg_video) else 0.0
-    bg_eff_fps = bg_src_fps * speed_factor
-    if target_fps_num > 0 and fps_str and bg_eff_fps > target_fps_num * 1.05:
-        vf_parts.append(f"fps={fps_str}")
-
-    bg_w_orig, bg_h_orig = probe_resolution(bg_video) if os.path.exists(bg_video) else (0, 0)
-    target_w_int, target_h_int = int(w), int(h)
-    if abs(zoom_factor - 1.0) < 0.001:
-        if bg_w_orig != target_w_int or bg_h_orig != target_h_int:
+        if abs(zoom_factor - 1.0) < 0.001:
+            if bg_w_orig != target_w_int or bg_h_orig != target_h_int:
+                vf_parts.extend([
+                    f"scale={w}:{h}:flags=fast_bilinear:force_original_aspect_ratio=decrease",
+                    f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
+                ])
+        else:
+            sw = max(2, (int(target_w_int * zoom_factor) // 2) * 2)
+            sh = max(2, (int(target_h_int * zoom_factor) // 2) * 2)
             vf_parts.extend([
-                f"scale={w}:{h}:flags=fast_bilinear:force_original_aspect_ratio=decrease",
+                f"scale={sw}:{sh}:flags=fast_bilinear:force_original_aspect_ratio=decrease",
+                f"crop=w='min(iw,{w})':h='min(ih,{h})':x='(iw-out_w)/2':y='(ih-out_h)/2'",
                 f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
             ])
-    else:
-        sw = max(2, (int(target_w_int * zoom_factor) // 2) * 2)
-        sh = max(2, (int(target_h_int * zoom_factor) // 2) * 2)
-        vf_parts.extend([
-            f"scale={sw}:{sh}:flags=fast_bilinear:force_original_aspect_ratio=decrease",
-            f"crop=w='min(iw,{w})':h='min(ih,{h})':x='(iw-out_w)/2':y='(ih-out_h)/2'",
-            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
-        ])
 
-    bg_cg_filter = _build_color_filter(
-        getattr(config, "bg_color_grade", None),
-        temp_dir=temp_dir,
-        allow_vignette=True,
-    )
-    if bg_cg_filter:
-        vf_parts.append(bg_cg_filter)
+        bg_cg_filter = _build_color_filter(
+            getattr(config, "bg_color_grade", None),
+            temp_dir=temp_dir,
+            allow_vignette=True,
+        )
+        if bg_cg_filter:
+            vf_parts.append(bg_cg_filter)
 
-    bg_blur = float(getattr(config, "bg_blur", 0.0) or 0.0)
-    if bg_blur > 0.001:
-        vf_parts.append(f"gblur=sigma={bg_blur:.2f}:steps=2")
+        if bg_blur > 0.001:
+            vf_parts.append(f"gblur=sigma={bg_blur:.2f}:steps=2")
 
-    if not vf_parts:
-        vf_parts.append("null")
+        if not vf_parts:
+            vf_parts.append("null")
 
     vf = ",".join(vf_parts)
     filter_parts = [f"[0:v]{vf}[v_base]"]
     current_base = "v_base"
 
-    is_edit_sub = bool(config.srt_folder)
-
-    for idx, (layer, resolved_path) in enumerate(active_layers):
-        input_index = 2 + idx
+    layer_base_input_idx = 1 if video_only else 2
+    for idx, (_layer, _resolved_path, _is_baked_png, chain, overlay_pos, _is_baked_loop, _is_alpha_baked) in enumerate(layer_specs):
+        input_index = layer_base_input_idx + idx
         layer_output = f"v_layer_{idx}"
-        speed_val = getattr(layer, "speed", 100)
-        layer_speed_factor = (speed_val / 100.0) if (speed_val != 100 and speed_val > 0) else 1.0
-        if speed_val != 100 and speed_val > 0:
-            pts_filter = f"setpts=(PTS-STARTPTS)/{layer_speed_factor:.3f},"
-        else:
-            pts_filter = "setpts=PTS-STARTPTS,"
-
-        layer_fps_filter = ""
-        if Path(resolved_path).suffix.lower() in VIDEO_EXTENSIONS:
-            layer_src_fps = probe_fps(resolved_path)
-            layer_eff_fps = layer_src_fps * layer_speed_factor
-            if target_fps_num > 0 and fps_str and layer_eff_fps > target_fps_num * 1.05:
-                layer_fps_filter = f"fps={fps_str},"
-            
-        chroma_filter = ""
-        if getattr(layer, "chroma_key_enabled", False):
-            sim = getattr(layer, "chroma_key_similarity", 0.38)
-            blend = getattr(layer, "chroma_key_blend", 0.08)
-            color_val = getattr(layer, "chroma_key_color", "#00FF00")
-            color_hex = color_val.replace("#", "0x")
-            chroma_filter = f"colorkey={color_hex}:{sim:.2f}:{blend:.2f},"
-            
-            spill = getattr(layer, "chroma_key_spill", 0.0)
-            if spill > 0.001:
-                hex_val = color_val.lstrip('#')
-                if len(hex_val) == 6:
-                    r_val = int(hex_val[0:2], 16)
-                    g_val = int(hex_val[2:4], 16)
-                    b_val = int(hex_val[4:6], 16)
-                else:
-                    r_val, g_val, b_val = 0, 255, 0
-                spill_type = "green" if g_val >= b_val and g_val >= r_val else ("blue" if b_val >= r_val else "green")
-                chroma_filter += f"despill=type={spill_type}:mix={spill:.2f},"
-
-        # Luma Key: only when chroma-key is off (mutually exclusive in the UI;
-        # this is the defensive fallback if a config somehow has both set).
-        luma_filter = ""
-        if not chroma_filter and getattr(layer, "luma_key_enabled", False):
-            lt = max(0.0, min(1.0, getattr(layer, "luma_key_threshold", 0.10)))
-            lo = max(0.0, min(1.0, getattr(layer, "luma_key_tolerance", 0.05)))
-            ls = max(0.0, min(1.0, getattr(layer, "luma_key_softness", 0.05)))
-            luma_filter = f"lumakey=threshold={lt:.3f}:tolerance={lo:.3f}:softness={ls:.3f},"
-
-        # 1. Probe original resolution of the layer clip
-        lw_orig, lh_orig = probe_resolution(resolved_path)
-        
-        # Virtual workspace the layer positions/sizes were authored in, kept in
-        # lock-step with the on-screen preview so a layer renders where the user
-        # dragged it at ANY output resolution (not just 16:9 720p):
-        #   - Edit-Video preview (video_layout_preview): 400px wide, aspect height
-        #   - Subtitle-mode preview (LiveFramePreview): the full target w x h
-        _tw, _th = int(w), int(h)
-        if is_edit_sub:
-            ws_w_virt = float(_tw)
-            ws_h_virt = float(_th)
-        else:
-            ws_w_virt = 400.0
-            ws_h_virt = (400.0 * _th / _tw) if _tw else 225.0
-
-        # Crop values
-        crop_t = getattr(layer, "crop_t", 0)
-        crop_b = getattr(layer, "crop_b", 0)
-        crop_l = getattr(layer, "crop_l", 0)
-        crop_r = getattr(layer, "crop_r", 0)
-
-        # Compute virtual uncropped layer size
-        if layer.size <= 150:
-            max_w_virt = ws_w_virt * (layer.size / 100.0)
-            max_h_virt = ws_h_virt * (layer.size / 100.0)
-            scale_factor_virt = min(max_w_virt / float(lw_orig), max_h_virt / float(lh_orig)) if lw_orig > 0 and lh_orig > 0 else 1.0
-            layer_w_virt = lw_orig * scale_factor_virt
-            layer_h_virt = lh_orig * scale_factor_virt
-        else:
-            layer_w_virt = float(layer.size)
-            layer_h_virt = layer_w_virt * lh_orig / float(lw_orig) if lw_orig > 0 else float(layer.size)
-
-        # Map virtual crop to actual pixel crop on the original video size
-        actual_crop_l = max(0, min(lw_orig - 10, int(lw_orig * (crop_l / float(layer_w_virt))))) if layer_w_virt > 0 else 0
-        actual_crop_r = max(0, min(lw_orig - actual_crop_l - 10, int(lw_orig * (crop_r / float(layer_w_virt))))) if layer_w_virt > 0 else 0
-        actual_crop_t = max(0, min(lh_orig - 10, int(lh_orig * (crop_t / float(layer_h_virt))))) if layer_h_virt > 0 else 0
-        actual_crop_b = max(0, min(lh_orig - actual_crop_t - 10, int(lh_orig * (crop_b / float(layer_h_virt))))) if layer_h_virt > 0 else 0
-
-        # Crop filter block
-        crop_filter = ""
-        if actual_crop_t > 0 or actual_crop_b > 0 or actual_crop_l > 0 or actual_crop_r > 0:
-            crop_filter = f"crop=iw-{actual_crop_l}-{actual_crop_r}:ih-{actual_crop_t}-{actual_crop_b}:{actual_crop_l}:{actual_crop_t},"
-
-        # Compute final scale width pixel_w relative to cropped virtual width
-        cropped_w_virt = max(10.0, layer_w_virt - crop_l - crop_r)
-        pixel_w = int(int(w) * (cropped_w_virt / ws_w_virt))
-        # Ensure even width for FFmpeg compatibility
-        pixel_w = max(4, (pixel_w // 2) * 2)
-
-        # gblur blurs all planes present in the pixel format, alpha included since
-        # we're already in rgba here -- softens cutout edges the same way the
-        # chroma-key/despill step does, rather than leaving them hard after blur.
-        blur_sigma = getattr(layer, "blur", 0.0)
-        blur_filter = f"gblur=sigma={blur_sigma:.2f}:steps=2," if blur_sigma > 0.001 else ""
-
-        # Per-layer colour grade (Pro), applied after keying/despill so the key
-        # colour isn't shifted before it's matched.
-        _cg = _build_color_filter(
-            getattr(layer, "color_grade", None),
-            temp_dir=temp_dir,
-            allow_vignette=False,
-        )
-        grade_filter = f"{_cg}," if _cg else ""
-
-        # Working pixel format:
-        # - Keep YUV whenever possible so FFmpeg doesn't burn CPU converting
-        #   YUV <-> RGBA on every frame.
-        # - Previously `colorchannelmixer=aa=1.00` was ALWAYS appended, which
-        #   only accepts RGB and silently forced an expensive yuva420p->rgba
-        #   conversion even at 100% opacity!
-        # - When opacity == 100% and no alpha-producing filter (chroma/luma/blur)
-        #   is active, keep plain `yuv420p` (no alpha channel at all -> fastest
-        #   overlay blit). Otherwise use `yuva420p` + `lut=a='val*...'` in YUV,
-        #   reserving `rgba` + `colorchannelmixer` only for RGB-only filters.
-        needs_rgba = bool(chroma_filter) or bool(grade_filter)
-        needs_alpha = needs_rgba or bool(luma_filter) or bool(blur_filter) or (layer.opacity < 0.999)
-        if needs_rgba:
-            layer_fmt = "rgba"
-        elif needs_alpha:
-            layer_fmt = "yuva420p"
-        else:
-            layer_fmt = "yuv420p"
-
-        if layer.opacity >= 0.999:
-            opacity_filter = ""
-        elif needs_rgba:
-            opacity_filter = f"colorchannelmixer=aa={layer.opacity:.2f},"
-        else:
-            opacity_filter = f"lut=a='val*{layer.opacity:.2f}',"
-
-        cropped_src_w = max(0, lw_orig - actual_crop_l - actual_crop_r) if lw_orig > 0 else 0
-        if needs_alpha and cropped_src_w > 0 and pixel_w <= cropped_src_w:
-            # Scale in source format before converting to rgba/yuva420p (also fuses
-            # 1:1 fullscreen pixel_w == cropped_src_w into a single swscale pass).
-            fmt_scale_filter = f"scale={pixel_w}:-2:flags=fast_bilinear,format={layer_fmt},"
-        else:
-            fmt_scale_filter = f"format={layer_fmt},scale={pixel_w}:-2:flags=fast_bilinear,"
-
-        filter_parts.append(
-            f"[{input_index}:v]{crop_filter}{pts_filter}{layer_fps_filter}{fmt_scale_filter}"
-            f"{chroma_filter}{luma_filter}{blur_filter}{grade_filter}{opacity_filter}setsar=1[{layer_output}]"
-        )
-
-        # Position calculations with scaled margins
-        scale_x = int(w) / ws_w_virt
-        scale_y = int(h) / ws_h_virt
-        
-        ml = int(layer.margin_l * scale_x)
-        mr = int(layer.margin_r * scale_x)
-        mt = int(layer.margin_t * scale_y)
-        mb = int(layer.margin_b * scale_y)
-
-        # Uncropped dimensions in output video pixels
-        layer_w_pixel = int(layer_w_virt * scale_x)
-        layer_h_pixel = int(layer_h_virt * scale_y)
-
-        crop_l_pixel = int(crop_l * scale_x)
-        crop_t_pixel = int(crop_t * scale_y)
-
-        # Combo positions: 4: Center, 0: BR, 1: BL, 2: TR, 3: TL
-        if layer.position == 4: # Center
-            overlay_pos = f"x=trunc((W-{layer_w_pixel})/2)+trunc(({ml}-{mr})/2)+{crop_l_pixel}:y=trunc((H-{layer_h_pixel})/2)+trunc(({mt}-{mb})/2)+{crop_t_pixel}"
-        elif layer.position == 0:  # Bottom-Right
-            overlay_pos = f"x=W-{layer_w_pixel}-{mr}+{crop_l_pixel}:y=H-{layer_h_pixel}-{mb}+{crop_t_pixel}"
-        elif layer.position == 1:  # Bottom-Left
-            overlay_pos = f"x={ml}+{crop_l_pixel}:y=H-{layer_h_pixel}-{mb}+{crop_t_pixel}"
-        elif layer.position == 2:  # Top-Right
-            overlay_pos = f"x=W-{layer_w_pixel}-{mr}+{crop_l_pixel}:y={mt}+{crop_t_pixel}"
-        else:  # 3: Top-Left
-            overlay_pos = f"x={ml}+{crop_l_pixel}:y={mt}+{crop_t_pixel}"
-            
-        next_base = f"v_base_next_{idx}" if idx < len(active_layers) - 1 else "v_layers_out"
+        filter_parts.append(f"[{input_index}:v]{chain}[{layer_output}]")
+        next_base = f"v_base_next_{idx}" if idx < len(layer_specs) - 1 else "v_layers_out"
         filter_parts.append(f"[{current_base}][{layer_output}]overlay={overlay_pos}:format=yuv420[{next_base}]")
         current_base = next_base
 
     # Bước cuối cùng: Áp dụng phụ đề trên CPU sau khi đã gộp layers
-    final_base = current_base if active_layers else "v_base"
+    final_base = current_base if layer_specs else "v_base"
     if sub_filter:
         filter_parts.append(f"[{final_base}]{sub_filter}[vout]")
     else:
@@ -2205,26 +2756,38 @@ def build_ffmpeg_cmd(
         "-filter_complex",
         filter_expr,
         "-map", "[vout]",
-        "-map", "1:a",
-        "-c:v", vcodec,
     ]
+    if not video_only:
+        cmd += ["-map", "1:a"]
+    cmd += ["-c:v", vcodec]
 
     if fps_val:
         cmd += ["-r", str(fps_val)]
 
+    pix_fmt = "nv12" if (config.use_gpu and any(t in vcodec.lower() for t in ("_qsv", "_amf"))) else "yuv420p"
     cmd += [
         *preset_flags,
         *quality_flags,
-        "-pix_fmt", "yuv420p",  # Định dạng pixel tối ưu nhất cho GPU NVENC và độ tương thích
-        "-c:a", "aac",
-        "-b:a", "192k",
+        "-pix_fmt", pix_fmt,
+    ]
+    if video_only:
+        cmd += ["-an", "-video_track_timescale", "90000"]
+        if chunk_frame_count > 0:
+            cmd += ["-frames:v", str(chunk_frame_count)]
+    else:
+        audio_flags = ["-c:a", "copy"] if _can_stream_copy_audio(audio_path) else ["-c:a", "aac", "-b:a", "192k"]
+        cmd += [*audio_flags]
+
+    cmd += [
         # 0 = auto (best for a lone job); a positive cap when the machine is
         # shared by several renders so N encoders don't each grab every core.
         "-threads", str(encoder_threads),
-        "-shortest",
-        "-movflags", "+faststart",
-        output_path
     ]
+    if not video_only:
+        cmd += ["-shortest"]
+    if faststart and not video_only:
+        cmd += ["-movflags", "+faststart"]
+    cmd.append(output_path)
 
     # DEBUG: Log final command inputs
     _dbg(f"\n[DEBUG] FFmpeg input files:")
@@ -2242,6 +2805,179 @@ def build_ffmpeg_cmd(
 # ---------------------------------------------------------------------------
 # High-level render job
 # ---------------------------------------------------------------------------
+
+def _render_pair_chunked(
+    *,
+    num_chunks: int,
+    bg_video: str,
+    bg_start: float,
+    slow_pct: float,
+    audio_path: str,
+    audio_duration: float,
+    temp_srt_path: str,
+    tmp_output_path: str,
+    config: RenderConfig,
+    plan: dict,
+    temp_dir: Path,
+    pair_label,
+    _progress,
+    _log,
+    should_abort,
+    is_paused,
+    slot,
+    ut_active: bool,
+    ut_lease,
+) -> None:
+    """Render 1 long video across N parallel video-only chunks, then lossless-concat + mux audio once."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from core.chunk_render import (
+        compute_chunk_ranges,
+        make_chunk_cpu_plan,
+        parse_fps_float,
+        slice_subtitle_file,
+        write_concat_manifest,
+    )
+
+    fps_num = parse_fps_float(getattr(config, "fps", "30"), default=30.0)
+    chunks = compute_chunk_ranges(audio_duration, num_chunks, fps=fps_num)
+    chunk_plan = make_chunk_cpu_plan(plan, len(chunks))
+    speed_factor = slow_pct / 100.0
+
+    # Ensure parallel chunks share one pre-bake cache even for standalone single-video renders
+    if not getattr(config, "batch_cache_dir", None):
+        chunk_shared_cache = temp_dir / "shared_cache"
+        chunk_shared_cache.mkdir(parents=True, exist_ok=True)
+        config = copy.copy(config)
+        config.batch_cache_dir = str(chunk_shared_cache)
+
+    _log(
+        f"[{pair_label}] ⚡ Bật chia đoạn song song ({len(chunks)} đoạn × ~{audio_duration/len(chunks):.0f}s) "
+        f"-> {chunk_plan['filter_threads']} filter / {chunk_plan['decoder_threads']} decoder threads mỗi đoạn"
+    )
+
+    progress_lock = threading.Lock()
+    chunk_done_sec = [0.0] * len(chunks)
+    chunk_abort_evt = threading.Event()
+
+    def _chunk_should_abort() -> bool:
+        return chunk_abort_evt.is_set() or bool(should_abort and should_abort())
+
+    def _run_one_chunk(c) -> str:
+        c_dir = temp_dir / f"chunk_{c.index}"
+        c_dir.mkdir(parents=True, exist_ok=True)
+        c_out = str(c_dir / f"part_{c.index}.mp4")
+
+        c_srt = ""
+        if temp_srt_path and os.path.exists(temp_srt_path):
+            ext = Path(temp_srt_path).suffix.lower() or ".ass"
+            c_srt = slice_subtitle_file(
+                temp_srt_path,
+                str(c_dir / f"sub_{c.index}{ext}"),
+                c.start_sec,
+                c.end_sec,
+            )
+
+        c_bg_start = bg_start + c.start_sec * speed_factor
+        # Add small safety margin (+1.5s) on source read; -frames:v enforces exact frame count
+        c_bg_dur = (c.duration_sec * speed_factor) + 1.5
+
+        c_cmd = build_ffmpeg_cmd(
+            bg_video=bg_video,
+            bg_start=c_bg_start,
+            bg_segment_duration=c_bg_dur,
+            slow_pct=slow_pct,
+            audio_path=audio_path,
+            srt_path=c_srt,
+            output_path=c_out,
+            config=config,
+            cpu=chunk_plan,
+            temp_dir=c_dir,
+            faststart=False,
+            video_only=True,
+            chunk_start_offset=c.start_sec,
+            chunk_frame_count=c.frame_count,
+        )
+
+        def _c_progress(pct: float, _msg: str) -> None:
+            frac = max(0.0, min(1.0, (float(pct) - 10.0) / 88.0))
+            with progress_lock:
+                chunk_done_sec[c.index] = max(chunk_done_sec[c.index], frac * c.duration_sec)
+                total_done = sum(chunk_done_sec)
+                unified_pct = min(12.0 + (total_done / max(audio_duration, 0.1)) * 83.0, 95.0)
+            _progress(
+                unified_pct,
+                f"[{pair_label}] Đang render song song ({len(chunks)} đoạn)... {total_done:.0f}/{audio_duration:.0f}s",
+            )
+
+        def _c_log(_line: str) -> None:
+            # Suppress noisy per-chunk stderr lines unless dev mode
+            if _DEV_MODE:
+                _log(f"[chunk {c.index}] {_line}")
+
+        _run_ffmpeg(
+            c_cmd,
+            c.duration_sec,
+            _c_progress,
+            _c_log,
+            f"{pair_label}-c{c.index}",
+            _chunk_should_abort,
+            slot=slot if c.index == 0 else None,
+            planned_renders=plan["renders"],
+            is_paused=is_paused,
+            ultra_turbo=ut_active,
+            ut_lease=ut_lease if c.index == 0 else None,
+        )
+        with progress_lock:
+            chunk_done_sec[c.index] = c.duration_sec
+        return c_out
+
+    chunk_paths: list[Optional[str]] = [None] * len(chunks)
+    first_error: Optional[BaseException] = None
+    with ThreadPoolExecutor(max_workers=len(chunks), thread_name_prefix="EncoMieChunk") as pool:
+        fut_to_idx = {pool.submit(_run_one_chunk, c): c.index for c in chunks}
+        for fut in as_completed(fut_to_idx):
+            idx = fut_to_idx[fut]
+            try:
+                chunk_paths[idx] = fut.result()
+            except BaseException as exc:
+                chunk_abort_evt.set()
+                if first_error is None:
+                    first_error = exc
+
+    if first_error is not None:
+        raise first_error
+    if should_abort and should_abort():
+        raise InterruptedError("Render đã bị dừng")
+
+    # Single lossless video concat + single audio mux pass (zero AAC seam clicks)
+    _progress(96, f"[{pair_label}] Đang ghép {len(chunks)} đoạn & đồng bộ âm thanh...")
+    manifest_path = write_concat_manifest([p for p in chunk_paths if p], temp_dir / "concat_list.txt")
+    audio_flags = ["-c:a", "copy"] if _can_stream_copy_audio(audio_path) else ["-c:a", "aac", "-b:a", "192k"]
+    concat_cmd = [
+        FFMPEG_PATH, "-y",
+        "-f", "concat", "-safe", "0", "-i", str(manifest_path),
+        "-i", audio_path,
+        "-map", "0:v", "-map", "1:a",
+        "-c:v", "copy",
+        *audio_flags,
+        "-shortest",
+        "-movflags", "+faststart",
+        tmp_output_path,
+    ]
+    _run_ffmpeg(
+        concat_cmd,
+        audio_duration,
+        lambda _p, _m: _progress(98, f"[{pair_label}] Đang hoàn tất đóng gói MP4..."),
+        _log,
+        f"{pair_label}-concat",
+        should_abort,
+        slot=slot,
+        planned_renders=1,
+        is_paused=is_paused,
+        ultra_turbo=ut_active,
+        ut_lease=ut_lease,
+    )
+
 
 def render_pair(
     pair: FilePair,
@@ -2320,11 +3056,21 @@ def render_pair(
     _log(f"Background: {os.path.basename(bg_video)}")
     _log(f"Segment start: {bg_start:.1f}s, duration: {bg_seg_dur:.1f}s, slow: {slow_pct:.1f}%")
 
+    global _STALE_TEMP_CLEANED
+    if not _STALE_TEMP_CLEANED:
+        with _STALE_TEMP_LOCK:
+            if not _STALE_TEMP_CLEANED:
+                _STALE_TEMP_CLEANED = True
+                cleanup_stale_temp_dirs()
+
     audio_stem = Path(pair.audio_path).stem
     output_filename = f"{audio_stem}.mp4"
     output_path = os.path.join(config.output_folder, output_filename)
 
     safe_idx = re.sub(r"[^A-Za-z0-9_-]", "_", str(pair.index))
+    tmp_output_path = os.path.join(
+        config.output_folder, f".{audio_stem}.tmp_{os.getpid()}_{safe_idx}.mp4"
+    )
     with tempfile.TemporaryDirectory(
         prefix=f"encomie_sub_{os.getpid()}_{safe_idx}_",
         ignore_cleanup_errors=True,
@@ -2392,12 +3138,20 @@ def render_pair(
         _wait_if_paused_pre_ffmpeg()
         _progress(12, f"[{pair.index}] Bắt đầu render với FFmpeg...")
 
-        from core.render_coord import RenderSlot, cpu_plan
+        from core.render_coord import RenderSlot, SystemAwakeGuard, UltraTurboLease, cpu_plan
 
-        with RenderSlot() as _slot:
+        ut_requested = bool(getattr(config, "ultra_turbo", False))
+        with RenderSlot() as _slot, UltraTurboLease(requested=ut_requested) as _ut_lease:
+            ut_active = _ut_lease.acquired
+            if ut_requested and not ut_active:
+                _log(
+                    "[sched] Một tiến trình FFmpeg khác đang giữ quyền Ultra Turbo — "
+                    "tự động chạy chế độ thường (chỉ 1 tiến trình duy nhất toàn máy được dùng Ultra Turbo)."
+                )
             plan = cpu_plan(
-                getattr(config, "max_concurrent_renders", 2),
+                1 if ut_active else getattr(config, "max_concurrent_renders", 2),
                 remaining_jobs=remaining_jobs,
+                ultra_turbo=ut_active,
             )
             _log(
                 f"[sched] mode={plan['mode']} | {plan['renders']} render(s) machine-wide -> "
@@ -2405,54 +3159,152 @@ def render_pair(
                 f"{plan['decoder_threads']} decoder threads"
             )
 
-            cmd = build_ffmpeg_cmd(
-                bg_video=bg_video,
-                bg_start=bg_start,
-                bg_segment_duration=bg_seg_dur,
-                slow_pct=slow_pct,
-                audio_path=pair.audio_path,
-                srt_path=temp_srt_path,
-                output_path=output_path,
-                config=config,
-                cpu=plan,
-                temp_dir=temp_dir,
+            from core.chunk_render import has_chunk_disk_headroom, resolve_chunk_count
+
+            num_chunks = resolve_chunk_count(
+                audio_duration,
+                use_gpu=bool(config.use_gpu),
+                logical_cpus=os.cpu_count() or 1,
+                planned_renders=plan["renders"],
+                ultra_turbo=ut_active,
+            )
+            use_chunked = (
+                num_chunks >= 2
+                and has_chunk_disk_headroom([temp_dir, Path(config.output_folder)])
             )
 
-            if _DEV_MODE:
-                _log("FFmpeg command: " + " ".join(shlex.quote(c) for c in cmd))
-            else:
-                _log(f"[{pair.index}] Đang render — {config.resolution}, {config.codec}")
-            _dbg("FFmpeg command: " + " ".join(shlex.quote(c) for c in cmd))
+            with SystemAwakeGuard(enabled=ut_active):
+                try:
+                    rendered_via_chunks = False
+                    if use_chunked:
+                        try:
+                            _render_pair_chunked(
+                                num_chunks=num_chunks,
+                                bg_video=bg_video,
+                                bg_start=bg_start,
+                                slow_pct=slow_pct,
+                                audio_path=pair.audio_path,
+                                audio_duration=audio_duration,
+                                temp_srt_path=temp_srt_path,
+                                tmp_output_path=tmp_output_path,
+                                config=config,
+                                plan=plan,
+                                temp_dir=temp_dir,
+                                pair_label=pair.index,
+                                _progress=_progress,
+                                _log=_log,
+                                should_abort=should_abort,
+                                is_paused=is_paused,
+                                slot=_slot,
+                                ut_active=ut_active,
+                                ut_lease=_ut_lease,
+                            )
+                            rendered_via_chunks = True
+                        except InterruptedError:
+                            raise
+                        except RuntimeError as chunk_err:
+                            _log(
+                                f"[{pair.index}] Chia đoạn song song gặp lỗi ({chunk_err}) — "
+                                "tự động chuyển về render 1 luồng ổn định..."
+                            )
+                            if os.path.exists(tmp_output_path):
+                                try:
+                                    os.unlink(tmp_output_path)
+                                except OSError:
+                                    pass
 
-            try:
-                _run_ffmpeg(
-                    cmd, audio_duration, _progress, _log, pair.index, should_abort,
-                    slot=_slot, planned_renders=plan["renders"], is_paused=is_paused,
-                )
-            except RuntimeError as hw_err:
-                # If NVDEC hardware decode failed (e.g. unsupported pixel format/codec),
-                # transparently retry once with CPU decode while keeping GPU encoding.
-                if config.use_gpu and "-hwaccel" in cmd:
-                    _log(f"[{pair.index}] NVDEC decode không tương thích ({hw_err}), tự động chuyển sang decode CPU...")
-                    cmd_cpu_dec = build_ffmpeg_cmd(
-                        bg_video=bg_video,
-                        bg_start=bg_start,
-                        bg_segment_duration=bg_seg_dur,
-                        slow_pct=slow_pct,
-                        audio_path=pair.audio_path,
-                        srt_path=temp_srt_path,
-                        output_path=output_path,
-                        config=config,
-                        cpu=plan,
-                        use_hwaccel_decode=False,
-                        temp_dir=temp_dir,
-                    )
-                    _run_ffmpeg(
-                        cmd_cpu_dec, audio_duration, _progress, _log, pair.index, should_abort,
-                        slot=_slot, planned_renders=plan["renders"], is_paused=is_paused,
-                    )
-                else:
-                    raise
+                    if not rendered_via_chunks:
+                        cmd = build_ffmpeg_cmd(
+                            bg_video=bg_video,
+                            bg_start=bg_start,
+                            bg_segment_duration=bg_seg_dur,
+                            slow_pct=slow_pct,
+                            audio_path=pair.audio_path,
+                            srt_path=temp_srt_path,
+                            output_path=tmp_output_path,
+                            config=config,
+                            cpu=plan,
+                            temp_dir=temp_dir,
+                        )
+
+                        if _DEV_MODE:
+                            _log("FFmpeg command: " + " ".join(shlex.quote(c) for c in cmd))
+                        else:
+                            _log(f"[{pair.index}] Đang render — {config.resolution}, {config.codec}")
+                        _dbg("FFmpeg command: " + " ".join(shlex.quote(c) for c in cmd))
+
+                        try:
+                            _run_ffmpeg(
+                                cmd, audio_duration, _progress, _log, pair.index, should_abort,
+                                slot=_slot, planned_renders=plan["renders"], is_paused=is_paused,
+                                ultra_turbo=ut_active, ut_lease=_ut_lease,
+                            )
+                        except RuntimeError as hw_err:
+                            # 1) NVDEC decode fallback -> keep GPU encode
+                            if config.use_gpu and "-hwaccel" in cmd:
+                                _log(f"[{pair.index}] NVDEC decode không tương thích ({hw_err}), tự động chuyển sang decode CPU...")
+                                cmd_cpu_dec = build_ffmpeg_cmd(
+                                    bg_video=bg_video,
+                                    bg_start=bg_start,
+                                    bg_segment_duration=bg_seg_dur,
+                                    slow_pct=slow_pct,
+                                    audio_path=pair.audio_path,
+                                    srt_path=temp_srt_path,
+                                    output_path=tmp_output_path,
+                                    config=config,
+                                    cpu=plan,
+                                    use_hwaccel_decode=False,
+                                    temp_dir=temp_dir,
+                                )
+                                _run_ffmpeg(
+                                    cmd_cpu_dec, audio_duration, _progress, _log, pair.index, should_abort,
+                                    slot=_slot, planned_renders=plan["renders"], is_paused=is_paused,
+                                    ultra_turbo=ut_active, ut_lease=_ut_lease,
+                                )
+                            # 2) GPU encoder init/runtime fallback (e.g. QSV/AMF/AV1 unsupported on driver) -> CPU libx264
+                            elif config.use_gpu:
+                                _log(f"[{pair.index}] GPU encoder '{config.codec}' không khả dụng ({hw_err}), tự động chuyển sang CPU libx264...")
+                                fallback_cfg = copy.copy(config)
+                                fallback_cfg.use_gpu = False
+                                fallback_cfg.codec = "libx264"
+                                cmd_cpu_enc = build_ffmpeg_cmd(
+                                    bg_video=bg_video,
+                                    bg_start=bg_start,
+                                    bg_segment_duration=bg_seg_dur,
+                                    slow_pct=slow_pct,
+                                    audio_path=pair.audio_path,
+                                    srt_path=temp_srt_path,
+                                    output_path=tmp_output_path,
+                                    config=fallback_cfg,
+                                    cpu=plan,
+                                    use_hwaccel_decode=False,
+                                    temp_dir=temp_dir,
+                                )
+                                _run_ffmpeg(
+                                    cmd_cpu_enc, audio_duration, _progress, _log, pair.index, should_abort,
+                                    slot=_slot, planned_renders=plan["renders"], is_paused=is_paused,
+                                    ultra_turbo=ut_active, ut_lease=_ut_lease,
+                                )
+                            else:
+                                raise
+                    # Retry os.replace briefly on Windows transient locks (Defender/Explorer)
+                    last_replace_err: Optional[OSError] = None
+                    for attempt in range(6):
+                        try:
+                            os.replace(tmp_output_path, output_path)
+                            last_replace_err = None
+                            break
+                        except PermissionError as exc:
+                            last_replace_err = exc
+                            time.sleep(0.05 * (attempt + 1))
+                    if last_replace_err is not None:
+                        raise last_replace_err
+                finally:
+                    if os.path.exists(tmp_output_path):
+                        try:
+                            os.unlink(tmp_output_path)
+                        except OSError:
+                            pass
 
     _progress(100, f"[{pair.index}] Hoàn thành! → {output_filename}")
     return output_path
@@ -2471,16 +3323,19 @@ def _run_ffmpeg(
     slot=None,
     planned_renders: int = 1,
     is_paused=None,
+    ultra_turbo: bool = False,
+    ut_lease=None,
 ):
     import time as _time
     time_pattern = re.compile(r"time=(\d+):(\d+):(\d+\.\d+)")
 
     creationflags = 0
     if sys.platform == "win32":
-        # Initial priority: BELOW_NORMAL for 1-2 renders, IDLE for >=3 renders.
-        # apply_render_profile() below enforces the exact CPU Affinity, Priority,
-        # and Disk I/O Priority and dynamically rebalances if concurrency changes.
-        prio_flag = 0x00000040 if planned_renders >= 3 else 0x00004000
+        # Initial priority: ABOVE_NORMAL for exclusive Ultra Turbo, BELOW_NORMAL for 1-2, IDLE for >=3.
+        if ultra_turbo:
+            prio_flag = 0x00008000
+        else:
+            prio_flag = 0x00000040 if planned_renders >= 3 else 0x00004000
         creationflags = prio_flag | 0x08000000  # priority | CREATE_NO_WINDOW
 
     process = subprocess.Popen(
@@ -2512,7 +3367,9 @@ def _run_ffmpeg(
         last_rebalance = _time.monotonic()
         if sys.platform == "win32":
             initial_renders = max(planned_renders, active_render_count(), 1)
-            current_mode = apply_render_profile(int(process._handle), initial_renders)
+            current_mode = apply_render_profile(
+                int(process._handle), initial_renders, ultra_turbo=ultra_turbo
+            )
 
         line_queue: queue.Queue[Optional[str]] = queue.Queue()
 
@@ -2536,6 +3393,8 @@ def _run_ffmpeg(
         while True:
             if slot is not None:
                 slot.touch()
+            if ut_lease is not None:
+                ut_lease.touch()
 
             if should_abort and should_abort():
                 raise InterruptedError("Render đã bị dừng")
@@ -2544,16 +3403,21 @@ def _run_ffmpeg(
                 if sys.platform == "win32" and not suspended and suspend_process is not None:
                     suspended = suspend_process(int(process._handle))
                 while is_paused() and not (should_abort and should_abort()):
-                    if slot is not None:
-                        slot.touch()
+                    # Stop touching RenderSlot while paused so other instances aren't
+                    # throttled by a 0%-CPU paused render; keep UltraTurboLease so
+                    # exclusive Ultra Turbo ownership stays intact until resume/stop.
+                    if ut_lease is not None:
+                        ut_lease.touch()
                     _time.sleep(0.1)
                 if suspended and resume_process is not None:
                     resume_process(int(process._handle))
                     suspended = False
                 if should_abort and should_abort():
                     raise InterruptedError("Render đã bị dừng")
+                if slot is not None:
+                    slot.touch(force=True)
 
-            if sys.platform == "win32":
+            if sys.platform == "win32" and not ultra_turbo:
                 now_t = _time.monotonic()
                 if now_t - last_rebalance >= 3.0:
                     last_rebalance = now_t

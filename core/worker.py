@@ -5,6 +5,9 @@ Supports concurrent rendering of multiple video pairs.
 
 import copy
 import logging
+import os
+import shutil
+import tempfile
 import threading
 import time
 from typing import Callable, Optional
@@ -179,100 +182,113 @@ class RenderWorker(QThread):
             self.all_done.emit(0, 0)
             return
 
-        max_concurrent = max(1, int(getattr(self.config, "max_concurrent_renders", 2) or 1))
+        # Ultra Turbo strictly locks this instance to 1 concurrent FFmpeg stream
+        if getattr(self.config, "ultra_turbo", False):
+            max_concurrent = 1
+        else:
+            max_concurrent = max(1, int(getattr(self.config, "max_concurrent_renders", 2) or 1))
         stop_reason: Optional[str] = None
         stop_message = ""
 
-        while True:
-            # 1. Drain completed job notifications and join threads on this worker thread
-            with self._cond:
-                finished_batch = list(self._finished_queue)
-                self._finished_queue.clear()
+        # Create batch-scoped cache directory (shared across all videos & chunks in this run)
+        batch_cache_dir = tempfile.mkdtemp(prefix=f"encomie_batch_cache_{os.getpid()}_")
+        prev_batch_cache = getattr(self.config, "batch_cache_dir", None)
+        self.config.batch_cache_dir = batch_cache_dir
 
-            if finished_batch:
-                for idx, status, payload, job_thread in finished_batch:
-                    job_thread.join()
-                    with self._lock:
-                        self._active_jobs.pop(idx, None)
-                        if status != "aborted":
-                            self._completed_pairs.add(idx)
-                            self._job_progress[idx] = 100.0
+        try:
+            while True:
+                # 1. Drain completed job notifications and join threads on this worker thread
+                with self._cond:
+                    finished_batch = list(self._finished_queue)
+                    self._finished_queue.clear()
 
-                    if status == "done":
-                        self._success += 1
-                        self.pair_done.emit(idx, payload)
-                    elif status == "error":
-                        if getattr(job_thread, "reserved_quota", False):
-                            self._refund_quota(
-                                f"pair #{idx} failed",
-                                license_key=getattr(job_thread, "reserved_quota_key", self._license_key),
-                            )
-                        self._errors += 1
-                        self.pair_error.emit(idx, payload)
-                    elif status == "aborted":
-                        if getattr(job_thread, "reserved_quota", False):
-                            self._refund_quota(
-                                f"pair #{idx} aborted",
-                                license_key=getattr(job_thread, "reserved_quota_key", self._license_key),
-                            )
-                if any(st != "aborted" for _i, st, _p, _t in finished_batch):
-                    self._emit_unified_progress(force=True)
+                if finished_batch:
+                    for idx, status, payload, job_thread in finished_batch:
+                        job_thread.join()
+                        with self._lock:
+                            self._active_jobs.pop(idx, None)
+                            if status != "aborted":
+                                self._completed_pairs.add(idx)
+                                self._job_progress[idx] = 100.0
 
-            with self._lock:
-                aborted_now = self._abort
-                paused_now = self._paused
-                active_count = len(self._active_jobs)
-                jobs_to_abort = list(self._active_jobs.values()) if aborted_now else []
+                        if status == "done":
+                            self._success += 1
+                            self.pair_done.emit(idx, payload)
+                        elif status == "error":
+                            if getattr(job_thread, "reserved_quota", False):
+                                self._refund_quota(
+                                    f"pair #{idx} failed",
+                                    license_key=getattr(job_thread, "reserved_quota_key", self._license_key),
+                                )
+                            self._errors += 1
+                            self.pair_error.emit(idx, payload)
+                        elif status == "aborted":
+                            if getattr(job_thread, "reserved_quota", False):
+                                self._refund_quota(
+                                    f"pair #{idx} aborted",
+                                    license_key=getattr(job_thread, "reserved_quota_key", self._license_key),
+                                )
+                    if any(st != "aborted" for _i, st, _p, _t in finished_batch):
+                        self._emit_unified_progress(force=True)
 
-            if aborted_now:
-                self._pending_pairs.clear()
-                for job in jobs_to_abort:
-                    job.abort()
-
-            # 2. Launch new jobs when allowed and concurrency slots are available
-            if (
-                not aborted_now
-                and stop_reason is None
-                and not paused_now
-                and self._pending_pairs
-                and active_count < max_concurrent
-            ):
-                gate_reason, gate_msg = self._refresh_license_and_entitlements()
-                if gate_reason is not None:
-                    stop_reason = gate_reason
-                    stop_message = gate_msg
-                    self._pending_pairs.clear()
-                else:
-                    launch_reason, launch_msg = self._launch_available_jobs(max_concurrent)
-                    if launch_reason is not None:
-                        stop_reason = launch_reason
-                        stop_message = launch_msg
-                        self._pending_pairs.clear()
-
-            # 3. Check clean exit condition or wait for job completion / control event
-            with self._cond:
-                if self._finished_queue:
-                    continue
-                active_count = len(self._active_jobs)
-                aborted_now = self._abort
-
-                if active_count == 0 and (aborted_now or stop_reason is not None or not self._pending_pairs):
-                    break
+                with self._lock:
+                    aborted_now = self._abort
+                    paused_now = self._paused
+                    active_count = len(self._active_jobs)
+                    jobs_to_abort = list(self._active_jobs.values()) if aborted_now else []
 
                 if aborted_now:
-                    jobs_to_abort = list(self._active_jobs.values())
-                else:
-                    jobs_to_abort = []
+                    self._pending_pairs.clear()
+                    for job in jobs_to_abort:
+                        job.abort()
 
-                if not jobs_to_abort:
-                    self._cond.wait(timeout=0.5)
+                # 2. Launch new jobs when allowed and concurrency slots are available
+                if (
+                    not aborted_now
+                    and stop_reason is None
+                    and not paused_now
+                    and self._pending_pairs
+                    and active_count < max_concurrent
+                ):
+                    gate_reason, gate_msg = self._refresh_license_and_entitlements()
+                    if gate_reason is not None:
+                        stop_reason = gate_reason
+                        stop_message = gate_msg
+                        self._pending_pairs.clear()
+                    else:
+                        launch_reason, launch_msg = self._launch_available_jobs(max_concurrent)
+                        if launch_reason is not None:
+                            stop_reason = launch_reason
+                            stop_message = launch_msg
+                            self._pending_pairs.clear()
 
-            if jobs_to_abort:
-                for job in jobs_to_abort:
-                    job.abort()
+                # 3. Check clean exit condition or wait for job completion / control event
                 with self._cond:
-                    if not self._finished_queue:
-                        self._cond.wait(timeout=0.2)
+                    if self._finished_queue:
+                        continue
+                    active_count = len(self._active_jobs)
+                    aborted_now = self._abort
+
+                    if active_count == 0 and (aborted_now or stop_reason is not None or not self._pending_pairs):
+                        break
+
+                    if aborted_now:
+                        jobs_to_abort = list(self._active_jobs.values())
+                    else:
+                        jobs_to_abort = []
+
+                    if not jobs_to_abort:
+                        self._cond.wait(timeout=0.5)
+
+                if jobs_to_abort:
+                    for job in jobs_to_abort:
+                        job.abort()
+                    with self._cond:
+                        if not self._finished_queue:
+                            self._cond.wait(timeout=0.2)
+        finally:
+            self.config.batch_cache_dir = prev_batch_cache
+            shutil.rmtree(batch_cache_dir, ignore_errors=True)
 
         with self._lock:
             final_aborted = self._abort

@@ -50,6 +50,12 @@ _REQUEST_SECRET_XOR_KEY = 0x5A
 # LICENSE_PRIVATE_KEY. Safe to ship. Replace on key rotation.
 _LICENSE_PUBLIC_KEY_B64 = "UPtPFh7vrp+pKatFCw4ktlA4YEZyOayMwjqdD/6Ydb8="
 
+# Separate offline Ed25519 public key (raw 32 bytes, base64) for verifying
+# signed auto-update manifests. Generated via `scripts/sign_release.py genkey`.
+# NEVER reuse `_LICENSE_PUBLIC_KEY_B64` here; the update signing private key
+# must remain strictly offline. Empty string fails closed until provisioned.
+_UPDATE_PUBLIC_KEY_B64 = "XDarl4WzFle6asQO3qWhgLnCbnT1sxJ0VbzV/QQTLss="
+
 
 def _request_hmac_secret() -> str:
     from core.app_paths import is_frozen_build
@@ -251,6 +257,46 @@ def verify_license_token(token: str) -> Optional[Dict[str, Any]]:
     try:
         claims = json.loads(_b64url_decode(body_b64))
         return claims if isinstance(claims, dict) else None
+    except Exception:
+        return None
+
+
+def verify_update_manifest_token(
+    token: str,
+    *,
+    public_key_b64: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Verify an Ed25519-signed auto-update manifest token (``<body_b64>.<sig_b64>``)
+    and return its parsed JSON payload dict, or ``None`` on any error.
+
+    Fail-closed: if the configured public key is empty or invalid, or if the
+    token format, Ed25519 signature, or JSON payload is invalid, returns ``None``.
+    """
+    if not isinstance(token, str) or not token:
+        return None
+    key_b64 = (_UPDATE_PUBLIC_KEY_B64 if public_key_b64 is None else public_key_b64)
+    if not isinstance(key_b64, str) or not key_b64.strip():
+        return None
+    try:
+        key_bytes = base64.b64decode(key_b64.strip(), validate=True)
+        verify_key = VerifyKey(key_bytes)
+    except Exception:
+        return None
+
+    parts = token.split(".")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        return None
+    body_b64, sig_b64 = parts
+
+    try:
+        verify_key.verify(body_b64.encode("ascii"), _b64url_decode(sig_b64))
+    except (BadSignatureError, Exception):
+        return None
+
+    try:
+        payload = json.loads(_b64url_decode(body_b64).decode("utf-8"))
+        return payload if isinstance(payload, dict) else None
     except Exception:
         return None
 

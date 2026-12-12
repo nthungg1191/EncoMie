@@ -329,6 +329,69 @@ def get_resource_path(relative_path: str) -> Path:
     return (Path.cwd() / relative_path).resolve()
 
 
+def get_user_bin_dir() -> Path:
+    """Machine-local per-user FFmpeg bin directory (`%LOCALAPPDATA%/EncoMie/bin`) for verified upgrades."""
+    if sys.platform.startswith("win"):
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            return Path(local) / "EncoMie" / "bin"
+    return app_data_dir() / "bin"
+
+
+def _is_reparse_or_symlink(p: Path) -> bool:
+    try:
+        return p.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(p))
+    except OSError:
+        return True
+
+
+def _verify_user_bin_binary(bin_name: str, *, public_key_b64: str | None = None) -> Path | None:
+    """Fail-closed verification of a user-installed FFmpeg/FFprobe binary via its signed receipt.
+
+    Returns the verified Path ONLY when:
+      1. Neither the directory nor the binary is a symlink/junction,
+      2. ``ffmpeg_receipt.json`` contains an Ed25519-verified manifest token, and
+      3. ``hmac.compare_digest(compute_file_sha256(bin_path), expected_sha256)`` succeeds.
+    Otherwise returns None so callers fall back cleanly to the read-only bundled ``bin/``.
+    """
+    import hmac
+
+    user_dir = get_user_bin_dir()
+    if not user_dir.exists() or _is_reparse_or_symlink(user_dir):
+        return None
+    bin_path = user_dir / bin_name
+    receipt_path = user_dir / "ffmpeg_receipt.json"
+    if not bin_path.is_file() or not receipt_path.is_file():
+        return None
+    if _is_reparse_or_symlink(bin_path) or _is_reparse_or_symlink(receipt_path):
+        return None
+
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        token = receipt.get("manifest_token") if isinstance(receipt, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            return None
+        from core.security import compute_file_sha256, verify_update_manifest_token
+
+        payload = verify_update_manifest_token(token, public_key_b64=public_key_b64)
+        if not isinstance(payload, dict):
+            return None
+        ff_pkg = payload.get("ffmpeg_package")
+        if not isinstance(ff_pkg, dict):
+            return None
+        sha_field = "ffmpeg_sha256" if bin_name.lower() == "ffmpeg.exe" else "ffprobe_sha256"
+        expected_sha = ff_pkg.get(sha_field)
+        if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+            return None
+        actual_sha = compute_file_sha256(bin_path).lower()
+        if not hmac.compare_digest(actual_sha, expected_sha.lower()):
+            logger.warning("[app_paths] User-bin %s SHA-256 mismatch; falling back to bundled bin.", bin_name)
+            return None
+        return bin_path
+    except Exception:
+        return None
+
+
 def get_bin_dir() -> Path:
     """Resolve the local `bin/` directory containing bundled FFmpeg/FFprobe binaries."""
     if is_frozen_build():
@@ -339,13 +402,19 @@ def get_bin_dir() -> Path:
 
 
 def get_ffmpeg_path() -> str:
-    """Return path to bundled `ffmpeg.exe` if present, otherwise `'ffmpeg'` on PATH."""
+    """Return path to Ed25519-verified user-upgraded or bundled `ffmpeg.exe`, else `'ffmpeg'`."""
+    verified_user = _verify_user_bin_binary("ffmpeg.exe")
+    if verified_user is not None:
+        return str(verified_user)
     candidate = get_bin_dir() / "ffmpeg.exe"
     return str(candidate) if candidate.exists() else "ffmpeg"
 
 
 def get_ffprobe_path() -> str:
-    """Return path to bundled `ffprobe.exe` if present, otherwise `'ffprobe'` on PATH."""
+    """Return path to Ed25519-verified user-upgraded or bundled `ffprobe.exe`, else `'ffprobe'`."""
+    verified_user = _verify_user_bin_binary("ffprobe.exe")
+    if verified_user is not None:
+        return str(verified_user)
     candidate = get_bin_dir() / "ffprobe.exe"
     return str(candidate) if candidate.exists() else "ffprobe"
 
