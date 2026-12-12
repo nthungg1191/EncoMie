@@ -130,9 +130,10 @@ class LicenseWindow(QDialog):
         layout.setSpacing(16)
 
         # Header Title
+        import ui.theme as _theme
         title_lbl = QLabel("Vui Lòng Nhập License Key", self)
         title_lbl.setWordWrap(True)
-        title_lbl.setStyleSheet("font-size: 18px; font-weight: bold; color: #ffffff;")
+        title_lbl.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {_theme.C_TEXT};")
         layout.addWidget(title_lbl)
 
         desc_lbl = QLabel("Nhập mã kích hoạt của bạn (Ví dụ: ENCO-XXXX-XXXX-XXXX)", self)
@@ -175,6 +176,7 @@ class LicenseWindow(QDialog):
         btn_layout.addWidget(self.btn_activate)
 
         layout.addLayout(btn_layout)
+        _theme.retheme_widget_tree(self, include_root=True)
 
     def _start_activation(self):
         if self._worker is not None and self._worker.isRunning():
@@ -281,7 +283,7 @@ class LicenseInfoDialog(QDialog):
                 font-weight: 600;
             }
             QPushButton#btnDeactivate:hover {
-                background-color: rgba(217, 92, 92, 0.28);
+                background-color: #d95c5c;
                 color: #ffffff;
             }
             QPushButton#btnClose {
@@ -310,9 +312,10 @@ class LicenseInfoDialog(QDialog):
         icon_lbl.setStyleSheet("font-size: 24px;")
         header_lay.addWidget(icon_lbl)
 
+        import ui.theme as _theme
         title = QLabel("Thông Tin Bản Quyền Ứng Dụng", self)
         title.setWordWrap(True)
-        title.setStyleSheet("font-size: 17px; font-weight: 700; color: #ffffff;")
+        title.setStyleSheet(f"font-size: 17px; font-weight: 700; color: {_theme.C_TEXT};")
         header_lay.addWidget(title)
         header_lay.addStretch()
         layout.addLayout(header_lay)
@@ -346,11 +349,11 @@ class LicenseInfoDialog(QDialog):
         elif status_enum == LicenseStatus.NOT_FOUND:
             status_icon = "⚪"
             status_display = "Chưa Kích Hoạt (Not Activated)"
-            status_color = "#94a3b8"  # Slate Gray
+            status_color = _theme.C_TEXT_MUTED
         elif status_enum == LicenseStatus.SERVER_ERROR:
             status_icon = "🟡"
             status_display = "Không Thể Kết Nối Máy Chủ"
-            status_color = "#eab308"  # Amber Yellow
+            status_color = "#b45309" if _theme.is_light_theme() else "#eab308"
         else:
             status_icon = "🔴"
             status_display = "Không Hợp Lệ (Invalid)"
@@ -384,8 +387,8 @@ class LicenseInfoDialog(QDialog):
         # Plan / gói bản quyền (từ features trong token đã ký, không phải từ is_valid)
         plan_val = (getattr(self.info, 'plan', '') or '').lower()
         plan_icon, plan_display, plan_color = {
-            'pro': ("💎", "Pro", "#3b82f6"),
-        }.get(plan_val, ("🆓", "Free", "#94a3b8"))
+            'pro': ("💎", "Pro", "#2563eb" if _theme.is_light_theme() else "#3b82f6"),
+        }.get(plan_val, ("🆓", "Free", _theme.C_TEXT_MUTED))
         features = getattr(self.info, 'features', None) or {}
         feature_bits = []
         if features.get("gpu"):
@@ -403,14 +406,17 @@ class LicenseInfoDialog(QDialog):
                 feature_bits.append(f"{max_videos} video/ngày")
         plan_suffix = f" &nbsp;<font color='#64748b' style='font-size: 11px;'>({', '.join(feature_bits)})</font>" if feature_bits else ""
 
+        key_color = "#0284c7" if _theme.is_light_theme() else "#38bdf8"
+        val_color = _theme.C_TEXT
+        muted_color = _theme.C_TEXT_MUTED
         info_lines = [
-            f"<b>🔑 Mã License Key:</b> &nbsp;<font color='#38bdf8' style='font-family: monospace; font-size: 14px;'>{key_val}</font>",
+            f"<b>🔑 Mã License Key:</b> &nbsp;<font color='{key_color}' style='font-family: monospace; font-size: 14px;'>{key_val}</font>",
             f"<b>{status_icon} Trạng thái:</b> &nbsp;<font color='{status_color}'><b>{status_display}</b></font>",
             f"<b>{plan_icon} Gói:</b> &nbsp;<font color='{plan_color}'><b>{plan_display}</b></font>{plan_suffix}",
-            f"<b>📅 Ngày bắt đầu:</b> &nbsp;<font color='#f1f5f9'>{created_val}</font>",
-            f"<b>⏳ Ngày hết hạn:</b> &nbsp;<font color='#f59e0b'><b>{expires_val}</b></font>",
-            f"<b>🖥️ Số thiết bị tối đa:</b> &nbsp;<font color='#f1f5f9'>{max_devices_val} Máy</font>",
-            f"<b>🆔 Mã máy (HWID):</b> &nbsp;<font color='#94a3b8' style='font-family: monospace;'>{machine_preview}</font>",
+            f"<b>📅 Ngày bắt đầu:</b> &nbsp;<font color='{val_color}'>{created_val}</font>",
+            f"<b>⏳ Ngày hết hạn:</b> &nbsp;<font color='#d97706'><b>{expires_val}</b></font>",
+            f"<b>🖥️ Số thiết bị tối đa:</b> &nbsp;<font color='{val_color}'>{max_devices_val} Máy</font>",
+            f"<b>🆔 Mã máy (HWID):</b> &nbsp;<font color='{muted_color}' style='font-family: monospace;'>{machine_preview}</font>",
         ]
         for text in info_lines:
             label = QLabel(text)
@@ -433,6 +439,7 @@ class LicenseInfoDialog(QDialog):
         btn_lay.addWidget(self.btn_close)
 
         layout.addLayout(btn_lay)
+        _theme.retheme_widget_tree(self, include_root=True)
 
     def _deactivate(self):
         if self._worker is not None and self._worker.isRunning():
