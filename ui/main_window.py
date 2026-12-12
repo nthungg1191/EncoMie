@@ -12,6 +12,7 @@ import os
 import random
 import sys
 import threading
+import time
 from pathlib import Path
 
 # Ensure project root is on the path whether this file is run directly
@@ -30,7 +31,7 @@ from PyQt6.QtWidgets import (
     QFrame, QGridLayout, QAbstractItemView, QTabWidget,
     QScrollArea, QLayout, QStackedWidget, QButtonGroup
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QRunnable, QThreadPool, QObject, QTimer
+from PyQt6.QtCore import Qt, pyqtSignal, QRunnable, QThread, QThreadPool, QObject, QTimer
 from PyQt6.QtGui import QColor, QImage, QKeySequence
 
 from core.version import APP_VERSION
@@ -51,6 +52,8 @@ from utils.gpu_detect import check_ffmpeg, check_ffprobe
 from core.license_manager import LicenseManager, LicenseStatus, LicenseInfo
 from license.license_window import LicenseWindow, LicenseInfoDialog
 from core.security import is_debugger_present, scan_suspicious_processes
+from core.updater import check_for_update, cleanup_post_update_artifacts
+from ui.update_dialog import UpdateDialog
 
 
 def _resolve_data_file(filename: str) -> Path:
@@ -88,7 +91,64 @@ CODECS = [
     ("H.264 AVC  — GPU (NVENC)", "h264_nvenc"),
     ("H.265 HEVC — CPU (libx265)", "libx265"),
     ("H.264 AVC  — CPU (libx264)", "libx264"),
+    ("AV1        — GPU (NVENC RTX 40/50)", "av1_nvenc"),
+    ("H.265 HEVC — GPU (Intel QSV)", "hevc_qsv"),
+    ("H.264 AVC  — GPU (Intel QSV)", "h264_qsv"),
+    ("H.265 HEVC — GPU (AMD AMF)", "hevc_amf"),
+    ("H.264 AVC  — GPU (AMD AMF)", "h264_amf"),
 ]
+
+CODEC_TOOLTIPS = {
+    "h264_nvenc": (
+        "H.264 — Card rời NVIDIA (Khuyên dùng)\n"
+        "• Tốc độ: Rất nhanh (dùng GPU NVIDIA).\n"
+        "• Tương thích: 100% mọi nền tảng (YouTube, TikTok, Facebook, CapCut, Premiere, điện thoại).\n"
+        "• Dung lượng: Vừa phải, ổn định nhất cho mọi nhu cầu."
+    ),
+    "hevc_nvenc": (
+        "H.265 (HEVC) — Card rời NVIDIA\n"
+        "• Tốc độ: Rất nhanh (dùng GPU NVIDIA).\n"
+        "• Dung lượng: Nhẹ hơn H.264 khoảng 25–35% ở cùng độ nét.\n"
+        "• Phù hợp: Đăng YouTube/TikTok hoặc lưu trữ video dài tiết kiệm ổ cứng."
+    ),
+    "av1_nvenc": (
+        "AV1 — Card rời NVIDIA RTX 40/50 Series\n"
+        "• Tốc độ: Cực nhanh (chỉ hỗ trợ trên RTX 40xx / 50xx).\n"
+        "• Dung lượng: Nhẹ nhất (nhẹ hơn H.264 ~40%), rất nét khi đăng YouTube.\n"
+        "• Lưu ý: Một số phần mềm dựng cũ hoặc máy đời cũ có thể chưa mở trực tiếp được AV1."
+    ),
+    "libx264": (
+        "H.264 — Chạy bằng CPU (Tương thích mọi máy)\n"
+        "• Tốc độ: Trung bình (dùng CPU, không cần card rời).\n"
+        "• Tương thích: 100% mọi thiết bị và phần mềm.\n"
+        "• Phù hợp: Máy không có card đồ họa rời hoặc khi dùng gói Free."
+    ),
+    "libx265": (
+        "H.265 (HEVC) — Chạy bằng CPU\n"
+        "• Tốc độ: Chậm hơn H.264 CPU nhưng file nhẹ hơn ~30%.\n"
+        "• Phù hợp: Máy không có card rời muốn giảm dung lượng file xuất."
+    ),
+    "h264_qsv": (
+        "H.264 — GPU tích hợp Intel (Quick Sync)\n"
+        "• Tốc độ: Nhanh hơn CPU nhiều lần trên máy dùng chip Intel có iGPU.\n"
+        "• Tương thích: 100% mọi nền tảng (YouTube, TikTok, điện thoại)."
+    ),
+    "hevc_qsv": (
+        "H.265 (HEVC) — GPU tích hợp Intel (Quick Sync)\n"
+        "• Tốc độ: Nhanh trên chip Intel có iGPU, file nhẹ hơn H.264 ~30%.\n"
+        "• Phù hợp: Xuất video dài trên laptop/PC Intel không có card rời."
+    ),
+    "h264_amf": (
+        "H.264 — Card đồ họa AMD Radeon (AMF)\n"
+        "• Tốc độ: Rất nhanh trên máy dùng card AMD Radeon.\n"
+        "• Tương thích: 100% mọi nền tảng (YouTube, TikTok, điện thoại)."
+    ),
+    "hevc_amf": (
+        "H.265 (HEVC) — Card đồ họa AMD Radeon (AMF)\n"
+        "• Tốc độ: Rất nhanh trên card AMD Radeon, file nhẹ hơn H.264 ~30%.\n"
+        "• Phù hợp: Đăng YouTube/TikTok hoặc lưu trữ tiết kiệm dung lượng."
+    ),
+}
 
 from ui.media_widgets import (
     FolderPicker,
@@ -363,10 +423,46 @@ class _LicenseCheckTask(QRunnable):
             pass
 
 
-class MainWindow(QMainWindow):
+_ACTIVE_UPDATE_CHECK_THREADS: set[QThread] = set()
 
-    def __init__(self):
+
+class _UpdateCheckThread(QThread):
+    """Background worker that checks for EncoMie updates off the GUI thread."""
+
+    result_ready = pyqtSignal(object, bool)  # (UpdateCheckResult, manual)
+
+    def __init__(
+        self,
+        current_version: str,
+        *,
+        manual: bool = False,
+        shutdown_event: threading.Event | None = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._current_version = current_version
+        self._manual = manual
+        self._shutdown_event = shutdown_event
+
+    def run(self):
+        result = check_for_update(self._current_version)
+        if self._shutdown_event is not None and self._shutdown_event.is_set():
+            return
+        try:
+            self.result_ready.emit(result, self._manual)
+        except RuntimeError:
+            pass
+
+
+class MainWindow(QMainWindow):
+    _codecs_detected_sig = pyqtSignal(object)
+
+    def __init__(self, updated_from: str = "", update_failed: bool = False):
         super().__init__()
+        self._supported_codecs: set[str] | None = None
+        self._codecs_detected_sig.connect(self._on_codecs_detected)
+        self._updated_from: str = (updated_from or "").strip()
+        self._update_failed: bool = bool(update_failed)
         self.setWindowTitle("EncoMie")
         
         # Thiết lập Icon cho cửa sổ ứng dụng
@@ -408,6 +504,20 @@ class MainWindow(QMainWindow):
         self._license_info_pending: bool = False
         self._license_dialog_open: bool = False
         self._mandatory_license_pending: bool = False
+        self._update_check_thread: _UpdateCheckThread | None = None
+        self._pending_update_manifest = None
+        self._update_dialog_open: bool = False
+        self._auto_check_updates: bool = bool(self._settings.get("auto_check_updates", True))
+        self._ui_theme: str = (
+            "light"
+            if str(self._settings.get("ui_theme", "dark")).strip().lower() == "light"
+            else "dark"
+        )
+        try:
+            self._update_last_check_ts: float = float(self._settings.get("update_last_check_ts", 0) or 0)
+        except (TypeError, ValueError):
+            self._update_last_check_ts = 0.0
+        self._update_skipped_version: str = str(self._settings.get("update_skipped_version", "") or "")
         self.license_manager = LicenseManager()
 
         # Background timer drives the periodic anti-tamper scan off the UI thread.
@@ -430,9 +540,9 @@ class MainWindow(QMainWindow):
         self._license_timer.start()
 
         self._build_ui()
-        self._apply_theme()
         install_spinbox_behavior(self)
         self._create_menu_bar()
+        self._apply_theme(self._ui_theme, save=False)
         # Fail closed on Pro UI features until async startup license check resolves
         self._apply_entitlements_to_ui(None)
         self._apply_saved_settings()
@@ -440,6 +550,11 @@ class MainWindow(QMainWindow):
         # Defer everything that shells out so the window paints immediately.
         QTimer.singleShot(0, self._check_deps)
         QTimer.singleShot(500, self._check_license_on_startup)
+        if self._updated_from:
+            QTimer.singleShot(800, self._handle_post_update_success)
+        elif self._update_failed:
+            QTimer.singleShot(800, self._handle_post_update_failed)
+        QTimer.singleShot(5000, self._maybe_auto_check_updates)
 
     # ---- Background probes (never block the UI thread) ----
 
@@ -634,12 +749,19 @@ class MainWindow(QMainWindow):
         mode_vid_act.setShortcut(QKeySequence("Ctrl+2"))
         mode_vid_act.triggered.connect(self._on_mode_video_clicked)
 
+        from ui.icons import get_icon
+
+        view_menu.addSeparator()
+        self._act_toggle_theme = view_menu.addAction(
+            get_icon("sun", size=14), "Chuyển Giao Diện Sáng / Tối"
+        )
+        self._act_toggle_theme.setShortcut(QKeySequence("Ctrl+Shift+T"))
+        self._act_toggle_theme.triggered.connect(self._toggle_ui_theme)
+
         view_menu.addSeparator()
         clear_log_act = view_menu.addAction("Xóa Nhật Ký Render")
         clear_log_act.setShortcut(QKeySequence("Ctrl+L"))
         clear_log_act.triggered.connect(self.log_text.clear)
-
-        from ui.icons import get_icon
 
         # 3. Run Menu
         run_menu = menubar.addMenu("Run")
@@ -666,18 +788,299 @@ class MainWindow(QMainWindow):
         act_act.triggered.connect(lambda: self._show_license_window(mandatory=False))
 
         help_menu.addSeparator()
+        check_upd_act = help_menu.addAction(get_icon("refresh", size=14), "Kiểm Tra Cập Nhật...")
+        check_upd_act.triggered.connect(lambda: self._check_for_updates(manual=True))
+        check_ff_act = help_menu.addAction(get_icon("info", size=14), "Kiểm Tra Phần Cứng...")
+        check_ff_act.triggered.connect(self._check_ffmpeg_manual)
+
         about_act = help_menu.addAction(get_icon("info", size=14), "Giới Thiệu EncoMie Pro...")
         about_act.setShortcut(QKeySequence("F1"))
         about_act.triggered.connect(self._show_about_dialog)
+
+        # Subtle clickable update badge in menubar right corner (hidden until an update is found)
+        from ui.theme import C_ACCENT, C_ACCENT_DIM, C_ACCENT_HOVER
+        self._btn_update_badge = QPushButton("")
+        self._btn_update_badge.setObjectName("UpdateBadgeBtn")
+        self._btn_update_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_update_badge.setToolTip("Nhấn để xem chi tiết và cập nhật EncoMie")
+        self._btn_update_badge.setStyleSheet(
+            f"QPushButton#UpdateBadgeBtn {{"
+            f"  background-color: {C_ACCENT_DIM};"
+            f"  color: {C_ACCENT};"
+            f"  border: 1px solid rgba(229, 153, 62, 0.45);"
+            f"  border-radius: 4px;"
+            f"  padding: 2px 10px;"
+            f"  margin: 2px 6px;"
+            f"  font-size: 11px;"
+            f"  font-weight: 600;"
+            f"}}"
+            f"QPushButton#UpdateBadgeBtn:hover {{"
+            f"  background-color: rgba(229, 153, 62, 0.25);"
+            f"  border-color: {C_ACCENT_HOVER};"
+            f"  color: {C_ACCENT_HOVER};"
+            f"}}"
+        )
+        self._btn_update_badge.clicked.connect(lambda: self._open_update_dialog())
+        self._btn_update_badge.setVisible(False)
+
+        # Compact Dark / Light theme toggle pill in menubar top-right corner
+        self._btn_theme_toggle = QPushButton(" Sáng")
+        self._btn_theme_toggle.setObjectName("ThemeToggleBtn")
+        self._btn_theme_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_theme_toggle.setToolTip("Chuyển giao diện Sáng / Tối (Ctrl+Shift+T)")
+        self._btn_theme_toggle.setIcon(get_icon("sun", size=13))
+        self._btn_theme_toggle.setStyleSheet(
+            "QPushButton#ThemeToggleBtn {"
+            "  background-color: #212328;"
+            "  color: #eceef2;"
+            "  border: 1px solid #31343d;"
+            "  border-radius: 4px;"
+            "  padding: 2px 9px;"
+            "  margin: 2px 6px 2px 2px;"
+            "  font-size: 11px;"
+            "  font-weight: 600;"
+            "}"
+            "QPushButton#ThemeToggleBtn:hover {"
+            "  background-color: #2a2d34;"
+            "  border-color: #e5993e;"
+            "}"
+        )
+        self._btn_theme_toggle.clicked.connect(self._toggle_ui_theme)
+
+        corner_box = QWidget(menubar)
+        corner_box.setStyleSheet("background: transparent; border: none;")
+        corner_lay = QHBoxLayout(corner_box)
+        corner_lay.setContentsMargins(0, 0, 2, 0)
+        corner_lay.setSpacing(4)
+        corner_lay.addWidget(self._btn_update_badge)
+        corner_lay.addWidget(self._btn_theme_toggle)
+        menubar.setCornerWidget(corner_box, Qt.Corner.TopRightCorner)
+
+    # ---- Auto-update lifecycle ----
+
+    def _is_render_busy(self) -> bool:
+        if getattr(self, "_render_auth_pending", False):
+            return True
+        if getattr(self, "_is_rendering", False):
+            return True
+        if self._worker is not None and self._worker.isRunning():
+            return True
+        render_workers = getattr(self, "_render_workers", None)
+        if render_workers:
+            for w in render_workers:
+                if w is not None and hasattr(w, "isRunning") and w.isRunning():
+                    return True
+        return False
+
+    def _handle_post_update_success(self):
+        if getattr(self, "_closing", False):
+            return
+        threading.Thread(
+            target=cleanup_post_update_artifacts,
+            name="encomie-post-update-cleanup",
+            daemon=True,
+        ).start()
+        msg = f"Đã cập nhật thành công lên EncoMie v{APP_VERSION}"
+        self._log(f"✅ {msg}")
+        if self.statusBar() is not None:
+            self.statusBar().showMessage(msg, 10000)
+
+    def _handle_post_update_failed(self):
+        if getattr(self, "_closing", False):
+            return
+        QMessageBox.warning(
+            self,
+            "Cập nhật không thành công",
+            f"Quá trình cập nhật không thể hoàn tất và hệ thống đã khôi phục an toàn "
+            f"về phiên bản EncoMie v{APP_VERSION}.",
+        )
+
+    def _maybe_auto_check_updates(self):
+        if getattr(self, "_closing", False):
+            return
+        if not self._auto_check_updates:
+            return
+        if time.time() - self._update_last_check_ts < 6 * 3600:
+            return
+        self._check_for_updates(manual=False)
+
+    def _check_for_updates(self, manual: bool = False):
+        if getattr(self, "_closing", False):
+            return
+        if self._update_check_thread is not None and self._update_check_thread.isRunning():
+            if manual and self.statusBar() is not None:
+                self.statusBar().showMessage("Đang kiểm tra cập nhật...", 3000)
+            return
+        if manual and self.statusBar() is not None:
+            self.statusBar().showMessage("Đang kiểm tra cập nhật...", 5000)
+
+        thread = _UpdateCheckThread(
+            APP_VERSION,
+            manual=manual,
+            shutdown_event=self._shutdown_event,
+            parent=None,
+        )
+        _ACTIVE_UPDATE_CHECK_THREADS.add(thread)
+        thread.finished.connect(lambda t=thread: _ACTIVE_UPDATE_CHECK_THREADS.discard(t))
+        thread.result_ready.connect(self._on_update_check_finished)
+        thread.finished.connect(self._on_update_check_thread_done)
+        self._update_check_thread = thread
+        thread.start()
+
+    def _on_update_check_thread_done(self):
+        if self._update_check_thread is not None:
+            self._update_check_thread.deleteLater()
+            self._update_check_thread = None
+
+    def _maybe_prompt_ffmpeg_upgrade(self, manifest, *, manual: bool = False) -> None:
+        from core.ffmpeg_manager import inspect_ffmpeg_health
+        from core.updater import parse_semver
+        from ui.ffmpeg_update_dialog import FFmpegUpdateDialog
+
+        ff_pkg = getattr(manifest, "ffmpeg_package", None) if manifest is not None else None
+        # Anti-replay: never accept ffmpeg_package from a manifest older than current APP_VERSION
+        if ff_pkg is not None and parse_semver(manifest.version) < parse_semver(APP_VERSION):
+            ff_pkg = None
+        if ff_pkg is None:
+            if manual:
+                QMessageBox.information(
+                    self,
+                    "Kiểm Tra Cập Nhật",
+                    f"Bạn đang sử dụng phiên bản mới nhất (EncoMie v{APP_VERSION}).",
+                )
+            return
+
+        health = inspect_ffmpeg_health(manifest_ffmpeg=ff_pkg)
+        if health.status in ("missing", "upgrade_gpu") or (manual and health.needs_action):
+            dlg = FFmpegUpdateDialog(
+                health,
+                ff_pkg,
+                manifest_token=getattr(manifest, "raw_token", ""),
+                is_render_active=self._is_render_busy,
+                parent=self,
+            )
+            dlg.installed_successfully.connect(self._start_hardware_codec_scan)
+            dlg.exec()
+        elif manual:
+            QMessageBox.information(
+                self,
+                "Kiểm Tra Cập Nhật",
+                f"Bạn đang sử dụng phiên bản mới nhất (EncoMie v{APP_VERSION}) và {health.reason_vi}",
+            )
+
+    def _check_ffmpeg_manual(self) -> None:
+        from core.ffmpeg_manager import inspect_ffmpeg_health
+        from core.updater import parse_semver
+        from ui.ffmpeg_update_dialog import FFmpegUpdateDialog
+
+        manifest = getattr(self, "_pending_update_manifest", None)
+        ff_pkg = getattr(manifest, "ffmpeg_package", None) if manifest is not None else None
+        if ff_pkg is not None and parse_semver(manifest.version) < parse_semver(APP_VERSION):
+            ff_pkg = None
+        health = inspect_ffmpeg_health(manifest_ffmpeg=ff_pkg)
+        dlg = FFmpegUpdateDialog(
+            health,
+            ff_pkg,
+            manifest_token=getattr(manifest, "raw_token", "") if ff_pkg is not None else "",
+            is_render_active=self._is_render_busy,
+            parent=self,
+        )
+        dlg.installed_successfully.connect(self._start_hardware_codec_scan)
+        dlg.exec()
+
+    def _on_update_check_finished(self, result, manual: bool):
+        if getattr(self, "_closing", False):
+            return
+
+        self._update_last_check_ts = int(time.time())
+        self._save_timer.start(300)
+
+        status = getattr(result, "status", "error")
+        manifest = getattr(result, "manifest", None)
+
+        if status == "update_available" and manifest is not None:
+            self._pending_update_manifest = manifest
+            if hasattr(self, "_btn_update_badge"):
+                self._btn_update_badge.setText(f"Cập nhật v{manifest.version}")
+                self._btn_update_badge.adjustSize()
+                self._btn_update_badge.setVisible(True)
+            if manual or manifest.mandatory or manifest.version != self._update_skipped_version:
+                self._open_update_dialog(manifest)
+            return
+
+        if status == "up_to_date":
+            self._pending_update_manifest = manifest
+            if hasattr(self, "_btn_update_badge"):
+                self._btn_update_badge.setVisible(False)
+            ff_pkg = getattr(manifest, "ffmpeg_package", None) if manifest is not None else None
+            if ff_pkg is not None:
+                self._maybe_prompt_ffmpeg_upgrade(manifest, manual=manual)
+            elif manual:
+                QMessageBox.information(
+                    self,
+                    "Kiểm Tra Cập Nhật",
+                    f"Bạn đang sử dụng phiên bản mới nhất (EncoMie v{APP_VERSION}).",
+                )
+            return
+
+        if status == "not_configured":
+            if manual:
+                QMessageBox.information(
+                    self,
+                    "Kiểm Tra Cập Nhật",
+                    "Tính năng tự động cập nhật chưa được cấu hình khóa xác thực trên bản dựng này.",
+                )
+            return
+
+        if manual:
+            err = getattr(result, "error_message", "") or "Lỗi không xác định"
+            QMessageBox.warning(
+                self,
+                "Không Thể Kiểm Tra Cập Nhật",
+                f"Không thể kiểm tra bản cập nhật mới.\nChi tiết: {err}",
+            )
+
+    def _open_update_dialog(self, manifest=None):
+        target = manifest if manifest is not None else self._pending_update_manifest
+        if target is None or getattr(self, "_closing", False) or self._update_dialog_open:
+            return
+        self._update_dialog_open = True
+        try:
+            dlg = UpdateDialog(
+                target,
+                current_version=APP_VERSION,
+                is_render_busy_cb=self._is_render_busy,
+                parent=self,
+            )
+            dlg.exec()
+        finally:
+            self._update_dialog_open = False
+
+        if dlg.skipped_version:
+            self._update_skipped_version = dlg.skipped_version
+            self._save_settings()
+
+        if dlg.update_launched:
+            self._save_settings()
+            self.close()
+            QTimer.singleShot(0, QApplication.quit)
+            return
+
+        if target.mandatory and not getattr(self, "_closing", False):
+            # Do not suppress future mandatory checks for 6 hours
+            self._update_last_check_ts = 0
+            self._save_settings()
+            self.close()
+            QTimer.singleShot(0, QApplication.quit)
 
     def _show_about_dialog(self):
         QMessageBox.about(
             self,
             "Giới Thiệu EncoMie Pro",
-            "<b>EncoMie Pro - Enterprise Commercial Video Suite</b><br>"
+            "<b>EncoMie Pro</b><br>"
             f"Phiên bản: <b>v{APP_VERSION} Pro</b><br>"
-            "Core Render: FFmpeg GPU Acceleration Engine<br>"
-            "License: Cloudflare Global D1 Worker Engine 2026<br>"
+            "Author: Giáp Thịnh <br>"
+            "Contact: <br>"
 
         )
 
@@ -831,15 +1234,158 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
-    def _apply_theme(self):
+    def _ensure_tab_theme(self, widget):
+        if widget is None:
+            return
+        from ui.theme import retheme_widget_tree
+        target = getattr(self, "_ui_theme", "dark")
+        if widget.property("_encomie_tab_theme") != target:
+            retheme_widget_tree(widget, target, include_root=True, defer_hidden=False)
+            widget.setProperty("_encomie_tab_theme", target)
+
+    def _toggle_ui_theme(self):
+        next_mode = "dark" if getattr(self, "_ui_theme", "dark") == "light" else "light"
+        # Smooth cross-fade overlay when the window is visible on a real desktop display
+        if self.isVisible() and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            try:
+                from PyQt6.QtCore import QEasingCurve, QPropertyAnimation
+                from PyQt6.QtWidgets import QGraphicsOpacityEffect
+
+                # Clean up any in-flight fade overlay if user toggles rapidly
+                prev_anim = getattr(self, "_theme_fade_anim", None)
+                if prev_anim is not None:
+                    prev_anim.stop()
+                prev_overlay = getattr(self, "_theme_fade_overlay", None)
+                if prev_overlay is not None:
+                    prev_overlay.hide()
+                    prev_overlay.deleteLater()
+                    self._theme_fade_overlay = None
+
+                snapshot = self.grab()
+                overlay = QLabel(self)
+                overlay.setPixmap(snapshot)
+                overlay.setGeometry(self.rect())
+                overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                effect = QGraphicsOpacityEffect(overlay)
+                effect.setOpacity(1.0)
+                overlay.setGraphicsEffect(effect)
+                overlay.show()
+                overlay.raise_()
+                self._theme_fade_overlay = overlay
+
+                self._apply_theme(next_mode, save=True)
+                overlay.raise_()
+
+                anim = QPropertyAnimation(effect, b"opacity", self)
+                anim.setDuration(180)
+                anim.setStartValue(1.0)
+                anim.setEndValue(0.0)
+                anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+                def _cleanup_overlay(ov=overlay):
+                    try:
+                        ov.hide()
+                        ov.deleteLater()
+                    except RuntimeError:
+                        pass
+                    if getattr(self, "_theme_fade_overlay", None) is ov:
+                        self._theme_fade_overlay = None
+
+                anim.finished.connect(_cleanup_overlay)
+                self._theme_fade_anim = anim
+                anim.start()
+                return
+            except Exception:
+                pass
+        self._apply_theme(next_mode, save=True)
+
+    def _update_theme_toggle_ui(self):
+        from ui.icons import get_icon
+        is_light = getattr(self, "_ui_theme", "dark") == "light"
+        if hasattr(self, "_btn_theme_toggle"):
+            if is_light:
+                self._btn_theme_toggle.setText(" Tối")
+                self._btn_theme_toggle.setIcon(get_icon("moon", size=13))
+                self._btn_theme_toggle.setToolTip("Chuyển sang giao diện Tối (Ctrl+Shift+T)")
+            else:
+                self._btn_theme_toggle.setText(" Sáng")
+                self._btn_theme_toggle.setIcon(get_icon("sun", size=13))
+                self._btn_theme_toggle.setToolTip("Chuyển sang giao diện Sáng (Ctrl+Shift+T)")
+        if hasattr(self, "_act_toggle_theme"):
+            self._act_toggle_theme.setText(
+                "Chuyển Giao Diện Tối (Dark)" if is_light else "Chuyển Giao Diện Sáng (Light)"
+            )
+            self._act_toggle_theme.setIcon(get_icon("moon" if is_light else "sun", size=14))
+
+    def _apply_theme(self, mode: str | None = None, *, save: bool = False):
         try:
             import PyQt6.QtSvg  # noqa: F401
         except ImportError:
             pass
 
-        from ui.theme import apply_dark_titlebar, build_main_window_qss
-        self.setStyleSheet(build_main_window_qss())
-        apply_dark_titlebar(self)
+        from ui.theme import (
+            build_main_window_qss,
+            build_menubar_qss,
+            retheme_widget_tree,
+            set_theme,
+            sync_app_palette,
+        )
+        import ui.theme as _theme
+        from ui.icons import get_icon
+
+        target = set_theme(mode if mode is not None else getattr(self, "_ui_theme", "dark"))
+        self._ui_theme = target
+        sync_app_palette(target)
+
+        was_enabled = self.updatesEnabled()
+        self.setUpdatesEnabled(False)
+        try:
+            self.setStyleSheet(build_main_window_qss())
+            menubar = self.menuBar()
+            if menubar is not None:
+                menubar.setStyleSheet(build_menubar_qss())
+            retheme_widget_tree(self, target, defer_hidden=self.isVisible())
+
+            # Refresh theme-dependent icons on transport buttons
+            if hasattr(self, "btn_render"):
+                self.btn_render.setIcon(
+                    get_icon("play", color=_theme.C_ACCENT_TEXT, active_color=_theme.C_ACCENT_TEXT, disabled_color=_theme.C_TEXT_DIM, size=13)
+                )
+            if hasattr(self, "btn_pause"):
+                is_paused = bool(getattr(self, "_worker", None) and getattr(self._worker, "is_paused", False))
+                self.btn_pause.setIcon(
+                    get_icon("play" if is_paused else "pause", color=_theme.C_TEXT, active_color=_theme.C_TEXT, disabled_color=_theme.C_TEXT_DIM, size=12)
+                )
+            if hasattr(self, "btn_stop"):
+                self.btn_stop.setIcon(
+                    get_icon("stop", color=_theme.C_DANGER_TEXT, active_color="#ffffff", disabled_color=_theme.C_TEXT_DIM, size=12)
+                )
+
+            # Refresh PairTable cell foregrounds (avoid near-white text on white rows)
+            for tbl_attr in ("pair_table", "vid_pair_table"):
+                tbl = getattr(self, tbl_attr, None)
+                if tbl is not None and hasattr(tbl, "retheme_items"):
+                    tbl.retheme_items()
+
+            # Refresh dynamic style helpers on child panels
+            if hasattr(self, "style_panel"):
+                try:
+                    self.style_panel._set_alignment_button(self.style_panel._current_alignment())
+                    self.style_panel._sync_one_word_ui()
+                except Exception:
+                    pass
+
+            self._update_theme_toggle_ui()
+        finally:
+            self.setUpdatesEnabled(was_enabled)
+            if was_enabled:
+                self.update()
+
+        if save:
+            if hasattr(self, "_save_timer"):
+                self._save_timer.start(250)
+            else:
+                self._save_settings()
 
     def _build_ui(self):
         # Enable top MenuBar
@@ -916,7 +1462,6 @@ class MainWindow(QMainWindow):
         self.main_splitter = splitter
         splitter.setHandleWidth(1)
         splitter.setChildrenCollapsible(False)
-        splitter.setStyleSheet("QSplitter::handle { background-color: #26282e; }")
 
         left   = self._build_left_panel()    # file selection
         middle = self._build_middle_panel()  # video player
@@ -942,7 +1487,8 @@ class MainWindow(QMainWindow):
     def _build_left_panel(self) -> QWidget:
         from ui.icons import get_icon
         panel = QWidget()
-        panel.setStyleSheet("background-color: #18191c; border-right: 1px solid #26282e;")
+        panel.setObjectName("LeftMediaPanel")
+        panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
@@ -1100,7 +1646,8 @@ class MainWindow(QMainWindow):
 
     def _build_middle_panel(self) -> QWidget:
         panel = QWidget()
-        panel.setStyleSheet("background-color: #111214;")
+        panel.setObjectName("CenterViewportPanel")
+        panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
@@ -1279,6 +1826,65 @@ class MainWindow(QMainWindow):
                 if not ow_on or align_changed:
                     self._stop_one_word_preview()
         self._active_preset = None
+
+    def _populate_codec_combo(self, supported: set[str] | None) -> None:
+        """Populate cmb_codec with supported hardware/CPU codecs and plain-Vietnamese tooltips."""
+        prev_val = self.cmb_codec.currentData()
+        was_blocked = self.cmb_codec.blockSignals(True)
+        try:
+            self.cmb_codec.clear()
+            for label, val in CODECS:
+                if supported is not None and val not in supported:
+                    continue
+                self.cmb_codec.addItem(label, val)
+                idx = self.cmb_codec.count() - 1
+                tip = CODEC_TOOLTIPS.get(val, "")
+                if tip:
+                    self.cmb_codec.setItemData(idx, tip, Qt.ItemDataRole.ToolTipRole)
+            if prev_val:
+                idx = self.cmb_codec.findData(prev_val)
+                if idx >= 0:
+                    self.cmb_codec.setCurrentIndex(idx)
+                else:
+                    # Saved codec not supported on this machine: prefer best H.264 GPU, else first item
+                    for pref in ("h264_nvenc", "h264_qsv", "h264_amf", "libx264"):
+                        p_idx = self.cmb_codec.findData(pref)
+                        if p_idx >= 0:
+                            self.cmb_codec.setCurrentIndex(p_idx)
+                            break
+        finally:
+            self.cmb_codec.blockSignals(was_blocked)
+        self._sync_codec_tooltip()
+
+    def _sync_codec_tooltip(self) -> None:
+        """Show the plain-Vietnamese explanation when hovering over cmb_codec."""
+        if not hasattr(self, "cmb_codec"):
+            return
+        val = self.cmb_codec.currentData()
+        self.cmb_codec.setToolTip(CODEC_TOOLTIPS.get(val, ""))
+
+    def _start_hardware_codec_scan(self) -> None:
+        """Probe machine GPU/CPU encoders in a background thread (0ms UI startup lag)."""
+        import threading
+        from core.video_processor import FFMPEG_PATH
+        from utils.gpu_detect import detect_supported_codecs
+
+        def _worker():
+            try:
+                supported = detect_supported_codecs(FFMPEG_PATH)
+                if not getattr(self, "_closing", False):
+                    self._codecs_detected_sig.emit(supported)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="codec-hw-probe").start()
+
+    def _on_codecs_detected(self, supported: set[str]) -> None:
+        if getattr(self, "_closing", False) or not supported:
+            return
+        self._supported_codecs = set(supported)
+        if hasattr(self, "cmb_codec"):
+            self._populate_codec_combo(self._supported_codecs)
 
     def _on_resolution_changed(self):
         """Sync resolution changes to video_layout_preview, preview_widget, and top Live Monitor label."""
@@ -1509,6 +2115,9 @@ class MainWindow(QMainWindow):
         self.inspector_tab_widget.tabBar().setVisible(False) # Hide original tabbar
         self.inspector_tab_widget.setStyleSheet("QTabWidget::pane { border: none; background: transparent; }")
         self.inspector_tab_widget.currentChanged.connect(self._sync_preview_guides)
+        self.inspector_tab_widget.currentChanged.connect(
+            lambda idx: self._ensure_tab_theme(self.inspector_tab_widget.widget(idx))
+        )
 
         # Tab 0: Subtitle & Style
         tab_sub = QWidget()
@@ -1684,7 +2293,25 @@ class MainWindow(QMainWindow):
         self.spn_bg_blur.setToolTip("Làm nhòe video nền bằng Gaussian Blur (0 = không nhòe)")
         self.spn_bg_blur.valueChanged.connect(self._on_bg_blur_changed)
 
-        for _spn in (self.spn_bg_zoom, self.spn_bg_blur):
+        self.spn_slow_min = QDoubleSpinBox(grp_bg_geom)
+        self.spn_slow_min.setRange(10, 100)
+        self.spn_slow_min.setProperty("spinDebugName", "export.slow_min")
+        self.spn_slow_min.setDecimals(0)
+        self.spn_slow_min.setValue(35.0)
+        self.spn_slow_min.setSingleStep(1.0)
+        self.spn_slow_min.setSuffix(" %")
+        self.spn_slow_min.setToolTip("Tốc độ chậm tối thiểu của video nền (%)")
+
+        self.spn_slow_max = QDoubleSpinBox(grp_bg_geom)
+        self.spn_slow_max.setRange(10, 100)
+        self.spn_slow_max.setProperty("spinDebugName", "export.slow_max")
+        self.spn_slow_max.setDecimals(0)
+        self.spn_slow_max.setValue(45.0)
+        self.spn_slow_max.setSingleStep(1.0)
+        self.spn_slow_max.setSuffix(" %")
+        self.spn_slow_max.setToolTip("Tốc độ chậm tối đa của video nền (%)")
+
+        for _spn in (self.spn_bg_zoom, self.spn_bg_blur, self.spn_slow_min, self.spn_slow_max):
             _spn.setMinimumWidth(84)
             _spn.setMaximumWidth(110)
             _spn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
@@ -1694,6 +2321,11 @@ class MainWindow(QMainWindow):
         bg_fx_flow.add_field("Thu phóng:", self.spn_bg_zoom, input_width=84)
         bg_fx_flow.add_field("Làm nhòe:", self.spn_bg_blur, input_width=84)
         bg_geom_lay.addWidget(bg_fx_flow)
+
+        bg_speed_flow = FlowWidget()
+        bg_speed_flow.add_field("Chậm min:", self.spn_slow_min, input_width=84)
+        bg_speed_flow.add_field("Chậm max:", self.spn_slow_max, input_width=84)
+        bg_geom_lay.addWidget(bg_speed_flow)
         bg_page_lay.addWidget(grp_bg_geom)
 
         grp_bg_color = QGroupBox("Chỉnh màu nền", bg_page)
@@ -1730,6 +2362,15 @@ class MainWindow(QMainWindow):
         self._btn_scope_layers.clicked.connect(lambda: self._layer_scope_stack.setCurrentIndex(1))
         self._btn_scope_bg.setChecked(True)
         self._layer_scope_stack.setCurrentIndex(0)
+        self._layer_scope_stack.currentChanged.connect(
+            lambda idx: self._ensure_tab_theme(self._layer_scope_stack.widget(idx))
+        )
+        self.layer_tab_widget.currentChanged.connect(
+            lambda idx: self._ensure_tab_theme(self.layer_tab_widget.widget(idx))
+        )
+        self.video_tab_widget.currentChanged.connect(
+            lambda idx: self._ensure_tab_theme(self.video_tab_widget.widget(idx))
+        )
 
         tab_layer_lay.addWidget(self._layer_scope_stack, 1)
 
@@ -1794,9 +2435,11 @@ class MainWindow(QMainWindow):
         r_lay.addWidget(codec_lbl)
 
         self.cmb_codec = QComboBox(grp_render)
-        for label, _ in CODECS:
-            self.cmb_codec.addItem(label)
+        self._populate_codec_combo(None)
+        self.cmb_codec.currentIndexChanged.connect(self._sync_codec_tooltip)
+        self._sync_codec_tooltip()
         r_lay.addWidget(self.cmb_codec)
+        self._start_hardware_codec_scan()
 
         # Group FPS & Concurrent in one compact 2-column row
         perf_row = QHBoxLayout()
@@ -1839,49 +2482,25 @@ class MainWindow(QMainWindow):
 
         speed_lbl = QLabel("Tốc độ chậm của video nền:", grp_render)
         speed_lbl.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
-        r_lay.addWidget(speed_lbl)
-
-        speed_row = QHBoxLayout()
-        speed_row.setSpacing(6)
-
-        min_lbl = QLabel("Min:", grp_render)
-        min_lbl.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
-        speed_row.addWidget(min_lbl)
-
-        self.spn_slow_min = QDoubleSpinBox(grp_render)
-        self.spn_slow_min.setRange(10, 100)
-        self.spn_slow_min.setProperty("spinDebugName", "export.slow_min")
-        self.spn_slow_min.setDecimals(0)
-        self.spn_slow_min.setValue(35.0)
-        self.spn_slow_min.setSingleStep(1.0)
-        self.spn_slow_min.setSuffix(" %")
-        speed_row.addWidget(self.spn_slow_min, 1)
-
-        max_lbl = QLabel("Max:", grp_render)
-        max_lbl.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
-        speed_row.addWidget(max_lbl)
-
-        self.spn_slow_max = QDoubleSpinBox(grp_render)
-        self.spn_slow_max.setRange(10, 100)
-        self.spn_slow_max.setProperty("spinDebugName", "export.slow_max")
-        self.spn_slow_max.setDecimals(0)
-        self.spn_slow_max.setValue(45.0)
-        self.spn_slow_max.setSingleStep(1.0)
-        self.spn_slow_max.setSuffix(" %")
-        speed_row.addWidget(self.spn_slow_max, 1)
-
-        r_lay.addLayout(speed_row)
-
         perf_flow = FlowWidget()
         perf_flow.add_field("FPS:", self.cmb_fps, input_width=78)
         perf_flow.add_field("Luồng:", self.spn_concurrent, input_width=78)
         r_lay.addWidget(perf_flow)
 
-        speed_flow = FlowWidget()
-        speed_flow.add_field("Chậm min:", self.spn_slow_min, input_width=78)
-        speed_flow.add_field("Chậm max:", self.spn_slow_max, input_width=78)
-        r_lay.addWidget(speed_flow)
-        for label in (fps_lbl, concurrent_lbl, speed_lbl, min_lbl, max_lbl):
+        self._prev_concurrent_before_ut = 2
+        self.chk_ultra_turbo = QCheckBox("⚡ Ultra Turbo (1 luồng tối đa)", grp_render)
+        self.chk_ultra_turbo.setStyleSheet(
+            "QCheckBox { font-size: 11px; font-weight: 600; color: #f5c27b; padding: 2px 0; }"
+        )
+        self.chk_ultra_turbo.setToolTip(
+            "Giải phóng 100% CPU"
+            "duy nhất 1 tiến trình FFmpeg toàn máy dùng Ultra Turbo cùng lúc "
+            "(máy có thể quạt mạnh và các app khác chậm hơn khi đang render)."
+        )
+        self.chk_ultra_turbo.toggled.connect(self._on_ultra_turbo_toggled)
+        r_lay.addWidget(self.chk_ultra_turbo)
+
+        for label in (fps_lbl, concurrent_lbl, speed_lbl):
             label.hide()
         tab_export_lay.addWidget(grp_render)
 
@@ -1947,7 +2566,7 @@ class MainWindow(QMainWindow):
         self.btn_stop.setStyleSheet(
             "QPushButton { background: rgba(217, 92, 92, 0.14); color: #ef8686; font-size: 11px; "
             "font-weight: 600; border-radius: 4px; border: 1px solid rgba(217, 92, 92, 0.40); }"
-            "QPushButton:hover { background: rgba(217, 92, 92, 0.25); color: #ffffff; }"
+            "QPushButton:hover { background: #d95c5c; color: #ffffff; }"
             "QPushButton:disabled { background: #16171a; color: #525660; border-color: #26282e; }"
         )
         self.btn_stop.clicked.connect(self._stop_render)
@@ -2015,11 +2634,6 @@ class MainWindow(QMainWindow):
                 )
                 field.setMinimumContentsLength(8)
 
-        for label in (min_lbl, max_lbl):
-            label.setMinimumWidth(56)
-            label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            label.setStyleSheet("font-size: 11px; color: #9499a6; border: none;")
-
         tab_export_scroll.setWidget(tab_export)
         tab_export_page = QWidget()
         tab_export_page_lay = QVBoxLayout(tab_export_page)
@@ -2030,7 +2644,8 @@ class MainWindow(QMainWindow):
         self.inspector_tab_widget.addTab(tab_export_page, "Cài đặt xuất")
 
         lay.addWidget(self.inspector_tab_widget, 1)
-        panel.setStyleSheet("background-color: #18191c; border-left: 1px solid #26282e;")
+        panel.setObjectName("RightInspectorPanel")
+        panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         return panel
 
     # ------------------------------------------------------------------
@@ -2089,7 +2704,15 @@ class MainWindow(QMainWindow):
             self.style_panel.load_from_style(preset)
 
             self.cmb_resolution.setCurrentIndex(s.get("resolution", 0))
-            self.spn_concurrent.setValue(s.get("max_concurrent_renders", 2))
+            saved_conc = max(1, min(8, int(s.get("max_concurrent_renders", 2))))
+            self._prev_concurrent_before_ut = saved_conc
+            self.spn_concurrent.setValue(saved_conc)
+            if hasattr(self, "chk_ultra_turbo"):
+                ut_on = bool(s.get("ultra_turbo", False))
+                self.chk_ultra_turbo.blockSignals(True)
+                self.chk_ultra_turbo.setChecked(ut_on)
+                self.chk_ultra_turbo.blockSignals(False)
+                self._apply_ultra_turbo_ui_lock(ut_on)
             self.spn_slow_min.setValue(s.get("slow_min", 35.0))
             self.spn_slow_max.setValue(s.get("slow_max", 45.0))
             bg_zoom_val = float(s.get("bg_zoom", 100.0))
@@ -2109,10 +2732,12 @@ class MainWindow(QMainWindow):
             self.cmb_fps.setCurrentIndex(idx if idx >= 0 else 2)
 
             codec_val = s.get("codec", "hevc_nvenc")
-            for i, (_, val) in enumerate(CODECS):
-                if val == codec_val:
-                    self.cmb_codec.setCurrentIndex(i)
-                    break
+            c_idx = self.cmb_codec.findData(codec_val)
+            if c_idx >= 0:
+                self.cmb_codec.setCurrentIndex(c_idx)
+            elif self.cmb_codec.count() > 0:
+                self.cmb_codec.setCurrentIndex(0)
+            self._sync_codec_tooltip()
 
             self._load_presets()
 
@@ -2289,7 +2914,7 @@ class MainWindow(QMainWindow):
             },
             "subtitle": self.style_panel.get_style().to_dict(),
             "render": {
-                "codec": CODECS[self.cmb_codec.currentIndex()][1],
+                "codec": self.cmb_codec.currentData() or CODECS[0][1],
                 "slow_min": self.spn_slow_min.value(),
                 "slow_max": self.spn_slow_max.value(),
                 "bg_zoom": self.spn_bg_zoom.value(),
@@ -2368,11 +2993,16 @@ class MainWindow(QMainWindow):
             "bg_zoom": self.spn_bg_zoom.value(),
             "bg_blur": self.spn_bg_blur.value(),
             "bg_color_grade": self.bg_color_panel.get_config().to_dict() if hasattr(self, "bg_color_panel") else None,
-            "codec": CODECS[self.cmb_codec.currentIndex()][1],
+            "codec": self.cmb_codec.currentData() or CODECS[0][1],
             "fps": self.cmb_fps.currentData(),
             "use_gpu": True,
             "subtitle_alignment": style.alignment,
-            "max_concurrent_renders": self.spn_concurrent.value(),
+            "max_concurrent_renders": (
+                self._prev_concurrent_before_ut
+                if (hasattr(self, "chk_ultra_turbo") and self.chk_ultra_turbo.isChecked())
+                else self.spn_concurrent.value()
+            ),
+            "ultra_turbo": bool(self.chk_ultra_turbo.isChecked()) if hasattr(self, "chk_ultra_turbo") else False,
         }
 
         # Save logo settings (5 layers)
@@ -2492,7 +3122,12 @@ class MainWindow(QMainWindow):
         ]
         for key in project_keys + keys_to_remove:
             settings_dict.pop(key, None)
-            
+
+        settings_dict["ui_theme"] = str(getattr(self, "_ui_theme", "dark") or "dark")
+        settings_dict["auto_check_updates"] = bool(getattr(self, "_auto_check_updates", True))
+        settings_dict["update_last_check_ts"] = int(getattr(self, "_update_last_check_ts", 0) or 0)
+        settings_dict["update_skipped_version"] = str(getattr(self, "_update_skipped_version", "") or "")
+
         cfg.save(settings_dict)
         self._auto_export_json()
 
@@ -2557,7 +3192,7 @@ class MainWindow(QMainWindow):
             },
             "subtitle": self.style_panel.get_style().to_dict(),
             "render": {
-                "codec": CODECS[self.cmb_codec.currentIndex()][1],
+                "codec": self.cmb_codec.currentData() or CODECS[0][1],
                 "slow_min": self.spn_slow_min.value(),
                 "slow_max": self.spn_slow_max.value(),
                 "bg_zoom": self.spn_bg_zoom.value(),
@@ -2717,7 +3352,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _build_config(self) -> RenderConfig:
-        codec_val = CODECS[self.cmb_codec.currentIndex()][1]
+        codec_val = self.cmb_codec.currentData() or CODECS[0][1]
         res_val = self.cmb_resolution.currentText().split(" ")[0]
         fps_val = str(self.cmb_fps.currentData() or "30")
         
@@ -2740,12 +3375,16 @@ class MainWindow(QMainWindow):
                 bg_blur=self.spn_bg_blur.value(),
                 bg_color_grade=self.bg_color_panel.get_config() if hasattr(self, "bg_color_panel") else None,
                 codec=codec_val,
-                use_gpu="nvenc" in codec_val,
+                use_gpu=any(t in codec_val for t in ("nvenc", "_qsv", "_amf")),
                 logo_path=None,
                 layers=configs,
                 resolution=res_val,
                 fps=fps_val,
-                max_concurrent_renders=self.spn_concurrent.value(),
+                max_concurrent_renders=(
+                    1 if (hasattr(self, "chk_ultra_turbo") and self.chk_ultra_turbo.isChecked())
+                    else self.spn_concurrent.value()
+                ),
+                ultra_turbo=bool(self.chk_ultra_turbo.isChecked()) if hasattr(self, "chk_ultra_turbo") else False,
             )
         else:
             preset = self.style_panel.get_style()
@@ -2770,7 +3409,7 @@ class MainWindow(QMainWindow):
                 bg_blur=self.spn_bg_blur.value(),
                 bg_color_grade=self.bg_color_panel.get_config() if hasattr(self, "bg_color_panel") else None,
                 codec=codec_val,
-                use_gpu="nvenc" in codec_val,
+                use_gpu=any(t in codec_val for t in ("nvenc", "_qsv", "_amf")),
                 logo_path=layer1.path if (layer1 and layer1.enabled) else None,
                 logo_position=layer1.position if layer1 else 0,
                 logo_size=layer1.size if layer1 else 100,
@@ -2778,8 +3417,58 @@ class MainWindow(QMainWindow):
                 layers=configs,
                 resolution=res_val,
                 fps=fps_val,
-                max_concurrent_renders=self.spn_concurrent.value(),
+                max_concurrent_renders=(
+                    1 if (hasattr(self, "chk_ultra_turbo") and self.chk_ultra_turbo.isChecked())
+                    else self.spn_concurrent.value()
+                ),
+                ultra_turbo=bool(self.chk_ultra_turbo.isChecked()) if hasattr(self, "chk_ultra_turbo") else False,
             )
+
+    def _apply_ultra_turbo_ui_lock(self, enabled: bool) -> None:
+        """Lock concurrency spinbox to 1 when Ultra Turbo is active; restore previous value when off."""
+        if not hasattr(self, "spn_concurrent"):
+            return
+        if enabled:
+            if self.spn_concurrent.isEnabled():
+                self._prev_concurrent_before_ut = self.spn_concurrent.value()
+            self.spn_concurrent.blockSignals(True)
+            self.spn_concurrent.setValue(1)
+            self.spn_concurrent.blockSignals(False)
+            self.spn_concurrent.setEnabled(False)
+            self.spn_concurrent.setToolTip("Ultra Turbo khóa cứng 1 luồng duy nhất để dồn 100% tài nguyên.")
+        else:
+            self.spn_concurrent.setEnabled(True)
+            prev = max(1, min(8, int(getattr(self, "_prev_concurrent_before_ut", 2) or 2)))
+            self.spn_concurrent.blockSignals(True)
+            self.spn_concurrent.setValue(prev)
+            self.spn_concurrent.blockSignals(False)
+            self.spn_concurrent.setToolTip("")
+
+    def _on_ultra_turbo_toggled(self, checked: bool) -> None:
+        if checked and not getattr(self, "_loading_state", False):
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Cảnh Báo Chế Độ ⚡ Ultra Turbo")
+            box.setText("<b>Bật chế độ ⚡ Ultra Turbo (Tốc độ tối đa)?</b>")
+            box.setInformativeText(
+                "• Mở khóa <b>100% CPU</b> "
+                "• Khóa cứng <b>1 luồng</b> và chỉ duy nhất <b>1 tiến trình FFmpeg toàn máy</b> được dùng Ultra Turbo cùng lúc.<br><br>"
+                "<b>⚠️ Lưu ý:</b> Nhiệt độ CPU/GPU sẽ tăng cao, quạt quay mạnh (đặc biệt trên laptop mỏng) "
+                "và các ứng dụng chạy song song (trình duyệt, OBS, họp online...) có thể bị chậm hoặc giật trong lúc render."
+            )
+            btn_ok = box.addButton("⚡ Bật Ultra Turbo", QMessageBox.ButtonRole.AcceptRole)
+            btn_cancel = box.addButton("Hủy", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_cancel)
+            box.exec()
+            if box.clickedButton() is not btn_ok:
+                self.chk_ultra_turbo.blockSignals(True)
+                self.chk_ultra_turbo.setChecked(False)
+                self.chk_ultra_turbo.blockSignals(False)
+                return
+
+        self._apply_ultra_turbo_ui_lock(bool(checked))
+        if not getattr(self, "_loading_state", False) and hasattr(self, "_save_timer"):
+            self._save_timer.start(500)
 
     def _validate(self) -> bool:
         errs = []
@@ -2939,14 +3628,15 @@ class MainWindow(QMainWindow):
         self._worker.start()
 
     def _set_pause_button_paused(self, paused: bool):
+        import ui.theme as _theme
         from ui.icons import get_icon
         self._render_paused = paused
         if paused:
             self.btn_pause.setText("Tiếp tục")
-            self.btn_pause.setIcon(get_icon("play", color="#e5993e", active_color="#f0a850", disabled_color="#525660", size=12))
+            self.btn_pause.setIcon(get_icon("play", color=_theme.C_ACCENT, active_color=_theme.C_ACCENT_HOVER, disabled_color=_theme.C_TEXT_DIM, size=12))
         else:
             self.btn_pause.setText("Tạm dừng")
-            self.btn_pause.setIcon(get_icon("pause", color="#eceef2", active_color="#eceef2", disabled_color="#525660", size=12))
+            self.btn_pause.setIcon(get_icon("pause", color=_theme.C_TEXT, active_color=_theme.C_TEXT, disabled_color=_theme.C_TEXT_DIM, size=12))
 
     def _toggle_pause_render(self):
         if not self._worker:
@@ -3986,6 +4676,13 @@ class MainWindow(QMainWindow):
         self._bg_pool.clear()
         self.frame_pool.waitForDone(1000)
         self._bg_pool.waitForDone(1000)
+        upd_thread = getattr(self, "_update_check_thread", None)
+        if upd_thread is not None and upd_thread.isRunning():
+            try:
+                upd_thread.result_ready.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            upd_thread.wait(2000)
         self._stop_one_word_preview(cleanup_temp=True)
         if self._worker and self._worker.isRunning():
             self._worker.abort()

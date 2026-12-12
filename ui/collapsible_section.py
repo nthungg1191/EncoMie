@@ -8,7 +8,18 @@ badge + subtitle so a layer's state reads without opening every section.
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSizePolicy
 from PyQt6.QtCore import Qt
 
-from ui.theme import C_ACCENT, C_BG, C_BORDER, C_HOVER, C_RAISED_BG, C_SUCCESS, C_TEXT, C_TEXT_MUTED, C_WARNING
+from ui.theme import (
+    C_ACCENT,
+    C_BG,
+    C_BORDER,
+    C_HOVER,
+    C_RAISED_BG,
+    C_SUCCESS,
+    C_TEXT,
+    C_TEXT_MUTED,
+    C_WARNING,
+    translate_qss_for_theme,
+)
 
 _BADGE_STYLES = {
     "on":   ("rgba(78, 168, 122, 0.16)", C_SUCCESS),
@@ -22,6 +33,7 @@ class CollapsibleSection(QWidget):
     def __init__(self, title: str, parent=None, open_: bool = False):
         super().__init__(parent)
         self._open = open_
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(
             f"CollapsibleSection {{ border: 1px solid {C_BORDER}; border-radius: 5px; background: {C_BG}; }}"
         )
@@ -98,8 +110,8 @@ class CollapsibleSection(QWidget):
         bg, fg = _BADGE_STYLES.get(kind, _BADGE_STYLES["off"])
         self._badge_lbl.setText(text)
         self._badge_lbl.setToolTip(text)
-        self._badge_lbl.setStyleSheet(
+        self._badge_lbl.setStyleSheet(translate_qss_for_theme(
             f"font-size: 9px; font-weight: 600; padding: 2px 7px; border-radius: 8px; "
             f"background: {bg}; color: {fg}; border: none;"
-        )
+        ))
         self._badge_lbl.setVisible(True)

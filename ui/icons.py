@@ -26,6 +26,8 @@ ICON_NAMES = (
     "safe_area",
     "video",
     "music",
+    "sun",
+    "moon",
 )
 
 
@@ -121,6 +123,25 @@ def _draw_glyph(p: QPainter, name: str, color: QColor, size: int) -> None:
         p.drawPolyline(QPolygonF([QPointF(9.0, 17.0), QPointF(9.0, 6.0), QPointF(19.0, 4.5), QPointF(19.0, 15.5)]))
         p.drawEllipse(QPointF(7.0, 17.5), 2.3, 2.0)
         p.drawEllipse(QPointF(17.0, 16.0), 2.3, 2.0)
+    elif name == "sun":
+        p.drawEllipse(QPointF(12.0, 12.0), 4.2, 4.2)
+        p.drawLine(QPointF(12.0, 2.5), QPointF(12.0, 5.0))
+        p.drawLine(QPointF(12.0, 19.0), QPointF(12.0, 21.5))
+        p.drawLine(QPointF(2.5, 12.0), QPointF(5.0, 12.0))
+        p.drawLine(QPointF(19.0, 12.0), QPointF(21.5, 12.0))
+        p.drawLine(QPointF(5.3, 5.3), QPointF(7.1, 7.1))
+        p.drawLine(QPointF(16.9, 16.9), QPointF(18.7, 18.7))
+        p.drawLine(QPointF(18.7, 5.3), QPointF(16.9, 7.1))
+        p.drawLine(QPointF(7.1, 16.9), QPointF(5.3, 18.7))
+    elif name == "moon":
+        path = QPainterPath()
+        path.moveTo(19.5, 14.2)
+        path.cubicTo(18.2, 17.8, 14.6, 20.0, 10.7, 19.6)
+        path.cubicTo(6.4, 19.1, 3.5, 15.2, 4.2, 10.9)
+        path.cubicTo(4.7, 7.4, 7.5, 4.6, 11.1, 4.1)
+        path.cubicTo(9.4, 6.9, 9.7, 10.6, 12.0, 12.9)
+        path.cubicTo(14.1, 15.0, 17.0, 15.4, 19.5, 14.2)
+        p.drawPath(path)
     else:
         p.drawEllipse(QPointF(12.0, 12.0), 6.0, 6.0)
 
@@ -139,18 +160,33 @@ def _render_pixmap(name: str, color_hex: str, size: int) -> QPixmap:
     return px
 
 
-@lru_cache(maxsize=128)
-def get_icon(
+@lru_cache(maxsize=256)
+def _get_icon_cached(
     name: str,
-    color: str = "#9499a6",
-    active_color: str = "#eceef2",
-    disabled_color: str = "#525660",
-    size: int = 16,
+    color: str,
+    active_color: str,
+    disabled_color: str,
+    size: int,
 ) -> QIcon:
-    """Return a cached HiDPI QIcon for the named studio vector glyph."""
     icon = QIcon()
     icon.addPixmap(_render_pixmap(name, color, size), QIcon.Mode.Normal, QIcon.State.Off)
     icon.addPixmap(_render_pixmap(name, active_color, size), QIcon.Mode.Active, QIcon.State.Off)
     icon.addPixmap(_render_pixmap(name, active_color, size), QIcon.Mode.Normal, QIcon.State.On)
     icon.addPixmap(_render_pixmap(name, disabled_color, size), QIcon.Mode.Disabled, QIcon.State.Off)
     return icon
+
+
+def get_icon(
+    name: str,
+    color: str | None = None,
+    active_color: str | None = None,
+    disabled_color: str | None = None,
+    size: int = 16,
+) -> QIcon:
+    """Return a cached HiDPI QIcon for the named studio vector glyph."""
+    if color is None or active_color is None or disabled_color is None:
+        import ui.theme as _theme
+        color = color or _theme.C_TEXT_MUTED
+        active_color = active_color or _theme.C_TEXT
+        disabled_color = disabled_color or _theme.C_TEXT_DIM
+    return _get_icon_cached(name, color, active_color, disabled_color, size)

@@ -437,6 +437,7 @@ class VideoLayerConfigWidget(QWidget):
 
         self.btn_chroma_color = QPushButton()
         self.btn_chroma_color.setFixedSize(44, 22)
+        self.btn_chroma_color.setProperty("_encomie_preserve_qss", True)
         self.btn_chroma_color.setStyleSheet(f"background-color: {self.chroma_key_color}; border: 1px solid #31343d; border-radius: 4px;")
         self.btn_chroma_color.clicked.connect(self._on_color_picker_clicked)
         color_row.addWidget(self.btn_chroma_color)

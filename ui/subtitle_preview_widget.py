@@ -33,6 +33,7 @@ from ui.theme import (
     C_TEXT,
     C_TEXT_MUTED,
     spinbox_arrows_qss,
+    translate_qss_for_theme,
 )
 
 from collections import OrderedDict
@@ -585,6 +586,11 @@ class SubtitlePreviewWidget(QWidget):
         )
 
         inner_rect.translate(bx, by)
+        self._sub_logical_rect = QRect(inner_rect)
+        self._sub_ref_w = ref_w
+        self._sub_ref_h = ref_h
+        self._sub_scale_x = scale_x
+        self._sub_scale_y = scale_y
 
         # 1. Shadow (drawn behind the box only if shadow is enabled and bg is enabled)
         if style.shadow_enabled and style.bg_enabled:
@@ -653,6 +659,7 @@ class LiveFramePreview(SubtitlePreviewWidget):
     layerResized = pyqtSignal(int, int)
     layerCropped = pyqtSignal(int, int, int, int, int)
     bgZoomChanged = pyqtSignal(float)
+    subtitleMoved = pyqtSignal(int, int, int, int)  # (alignment, margin_v, margin_l, margin_r)
 
     _LOGO_IMAGES_MAX = 16
 
@@ -697,6 +704,14 @@ class LiveFramePreview(SubtitlePreviewWidget):
         self._layer_rects = {}
         self._uncropped_layer_rects = {}
         self._crop_rect = QRect()
+        self._subtitle_rect = QRect()
+        self._sub_logical_rect = QRect()
+        self._sub_ref_w = 1280.0
+        self._sub_ref_h = 720.0
+        self._sub_scale_x = 1.0
+        self._sub_scale_y = 1.0
+        self._sub_hovered = False
+        self._subtitle_drag_enabled = True
         
         self.setStyleSheet(
             f"background: #0a0a0a; border-radius: 6px; "
@@ -1066,6 +1081,29 @@ class LiveFramePreview(SubtitlePreviewWidget):
                 self._start_size = self._logo_layers[self._selected_index - 1].size
                 return
 
+        # Click inside subtitle box (subtitles render above logo layers)
+        if (
+            self._subtitle_drag_enabled
+            and self._show_guides
+            and not self._subtitle_rect.isEmpty()
+            and self._subtitle_rect.adjusted(-6, -4, 6, 4).contains(pos)
+        ):
+            self._active_drag = "subtitle"
+            self._start_mouse = pos
+            self._start_sub_align = int(getattr(self._style, "alignment", 2))
+            self._start_sub_mv = int(getattr(self._style, "margin_v", 50))
+            self._start_sub_ml = int(getattr(self._style, "margin_l", 20))
+            self._start_sub_mr = int(getattr(self._style, "margin_r", 20))
+            self._start_sub_box_x = self._sub_logical_rect.x()
+            self._start_sub_box_y = self._sub_logical_rect.y()
+            self._start_sub_box_w = self._sub_logical_rect.width()
+            self._start_sub_box_h = self._sub_logical_rect.height()
+            self._sub_snap_x = False
+            self._sub_snap_y = False
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.update()
+            return
+
         # Click inside any enabled layer
         for i in sorted(self._layer_rects.keys(), reverse=True):
             rect = self._layer_rects[i]
@@ -1094,6 +1132,74 @@ class LiveFramePreview(SubtitlePreviewWidget):
 
         dx = pos.x() - self._start_mouse.x()
         dy = pos.y() - self._start_mouse.y()
+
+        # 0. Dragging subtitle freely in 2D on preview (all 9 ASS anchors + magnetic center snap)
+        if self._active_drag == "subtitle":
+            sub_sx = self._sub_scale_x if self._sub_scale_x > 0 else 1.0
+            sub_sy = self._sub_scale_y if self._sub_scale_y > 0 else 1.0
+            log_dx = int(round(dx / sub_sx))
+            log_dy = int(round(dy / sub_sy))
+
+            ref_w = max(1, int(round(self._sub_ref_w)))
+            ref_h = max(1, int(round(self._sub_ref_h)))
+            box_w = max(0, int(self._start_sub_box_w))
+            box_h = max(0, int(self._start_sub_box_h))
+            max_x = max(0, ref_w - box_w)
+            max_y = max(0, ref_h - box_h)
+
+            target_x = max(0, min(max_x, self._start_sub_box_x + log_dx))
+            target_y = max(0, min(max_y, self._start_sub_box_y + log_dy))
+
+            # Horizontal band with magnetic snap to exact center
+            center_x = max_x / 2.0
+            snap_x_thresh = 14.0
+            if abs(target_x - center_x) <= snap_x_thresh:
+                h_col = 1  # Center (2, 5, 8)
+                ml = 20
+                mr = 20
+                self._sub_snap_x = True
+            elif target_x < center_x:
+                h_col = 0  # Left (1, 4, 7)
+                ml = max(0, min(1200, int(round(target_x))))
+                mr = 20
+                self._sub_snap_x = False
+            else:
+                h_col = 2  # Right (3, 6, 9)
+                ml = 20
+                mr = max(0, min(1200, int(round(max_x - target_x))))
+                self._sub_snap_x = False
+
+            # Vertical band with magnetic snap to exact middle (zero 500px ceiling anywhere)
+            center_y = max_y / 2.0
+            snap_y_thresh = 12.0
+            if abs(target_y - center_y) <= snap_y_thresh:
+                v_row = 1  # Middle (4, 5, 6)
+                mv = 0
+                self._sub_snap_y = True
+            elif target_y < center_y:
+                v_row = 0  # Top (7, 8, 9)
+                mv = max(0, min(1200, int(round(target_y))))
+                self._sub_snap_y = False
+            else:
+                v_row = 2  # Bottom (1, 2, 3)
+                mv = max(0, min(1200, int(round(max_y - target_y))))
+                self._sub_snap_y = False
+
+            # Map (v_row, h_col) -> ASS numpad alignment 1..9
+            align_table = (
+                (7, 8, 9),  # Top: Left, Center, Right
+                (4, 5, 6),  # Middle: Left, Center, Right
+                (1, 2, 3),  # Bottom: Left, Center, Right
+            )
+            align = align_table[v_row][h_col]
+
+            self._style.alignment = align
+            self._style.margin_v = mv
+            self._style.margin_l = ml
+            self._style.margin_r = mr
+            self.subtitleMoved.emit(align, mv, ml, mr)
+            self.update()
+            return
 
         scale_x = self._ws_w_rendered / float(self._ws_w) if self._ws_w_rendered > 0 else 1.0
         scale_y = self._ws_h_rendered / float(self._ws_h) if self._ws_h_rendered > 0 else 1.0
@@ -1168,10 +1274,19 @@ class LiveFramePreview(SubtitlePreviewWidget):
             self.update()
 
     def mouseReleaseEvent(self, event):
+        was_sub = self._active_drag == "subtitle"
         self._active_drag = None
         self._resize_handle = None
         self._crop_handle = None
         self.setCursor(Qt.CursorShape.ArrowCursor)
+        if was_sub:
+            self.update()
+
+    def leaveEvent(self, event):
+        if getattr(self, "_sub_hovered", False):
+            self._sub_hovered = False
+            self.update()
+        super().leaveEvent(event)
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -1222,6 +1337,19 @@ class LiveFramePreview(SubtitlePreviewWidget):
                   self._hit_test_handle(active_rect.right(), active_rect.top() + active_rect.height() // 2, pos)):
                 self.setCursor(Qt.CursorShape.SizeHorCursor)
                 return
+
+        sub_hit = (
+            self._subtitle_drag_enabled
+            and self._show_guides
+            and not self._subtitle_rect.isEmpty()
+            and self._subtitle_rect.adjusted(-6, -4, 6, 4).contains(pos)
+        )
+        if sub_hit != self._sub_hovered:
+            self._sub_hovered = sub_hit
+            self.update()
+        if sub_hit:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            return
 
         for rect in self._layer_rects.values():
             if rect.contains(pos):
@@ -1507,10 +1635,70 @@ class LiveFramePreview(SubtitlePreviewWidget):
         self._draw_logo(p, vx, vy, vw, vh, scale_factor)
 
         # Paint subtitles
+        self._sub_logical_rect = QRect()
         p.save()
         p.translate(vx, vy)
         self._paint_subtitle(p, vw, vh, target_w, target_h)
         p.restore()
+
+        if not self._sub_logical_rect.isEmpty():
+            self._subtitle_rect = QRect(
+                int(vx + self._sub_logical_rect.x() * self._sub_scale_x),
+                int(vy + self._sub_logical_rect.y() * self._sub_scale_y),
+                max(24, int(self._sub_logical_rect.width() * self._sub_scale_x)),
+                max(20, int(self._sub_logical_rect.height() * self._sub_scale_y)),
+            )
+        else:
+            self._subtitle_rect = QRect()
+
+        # Subtle interactive drag guide around subtitle when hovered or dragging
+        if self._show_guides and not self._subtitle_rect.isEmpty() and (
+            self._sub_hovered or self._active_drag == "subtitle"
+        ):
+            p.save()
+            guide_rect = self._subtitle_rect.adjusted(-4, -3, 4, 3)
+            pen = QPen(QColor("#e5993e"), 1.5, Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(guide_rect, 4, 4)
+            if self._active_drag == "subtitle":
+                # Magnetic snap crosshair lines when centered horizontally / vertically
+                snap_pen = QPen(QColor(6, 182, 212, 180), 1.0, Qt.PenStyle.DashLine)
+                if getattr(self, "_sub_snap_x", False):
+                    p.setPen(snap_pen)
+                    cx_line = vx + vw // 2
+                    p.drawLine(cx_line, vy, cx_line, vy + vh)
+                if getattr(self, "_sub_snap_y", False):
+                    p.setPen(snap_pen)
+                    cy_line = vy + vh // 2
+                    p.drawLine(vx, cy_line, vx + vw, cy_line)
+
+                mv = int(getattr(self._style, "margin_v", 0))
+                al = int(getattr(self._style, "alignment", 2))
+                v_label = "Trên" if al in (7, 8, 9) else ("Giữa" if al in (4, 5, 6) else "Dưới")
+                if al in (1, 4, 7):
+                    h_label = f"Trái {int(getattr(self._style, 'margin_l', 0))}px"
+                elif al in (3, 6, 9):
+                    h_label = f"Phải {int(getattr(self._style, 'margin_r', 0))}px"
+                else:
+                    h_label = "Giữa"
+                badge_txt = f"{v_label} {mv}px • {h_label}" if al not in (4, 5, 6) else f"Giữa dọc • {h_label}"
+                bf = QFont("Segoe UI", 9)
+                bf.setBold(True)
+                p.setFont(bf)
+                bfm = p.fontMetrics()
+                bw = bfm.horizontalAdvance(badge_txt) + 12
+                bh = bfm.height() + 6
+                bx_b = max(vx + 4, min(vx + vw - bw - 4, guide_rect.center().x() - bw // 2))
+                by_b = guide_rect.top() - bh - 4
+                if by_b < vy + 4:
+                    by_b = guide_rect.bottom() + 4
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(18, 18, 22, 220))
+                p.drawRoundedRect(QRect(bx_b, by_b, bw, bh), 4, 4)
+                p.setPen(QColor("#f5c27b"))
+                p.drawText(QRect(bx_b, by_b, bw, bh), Qt.AlignmentFlag.AlignCenter, badge_txt)
+            p.restore()
 
 
 # ---------------------------------------------------------------------------
@@ -1547,9 +1735,8 @@ class ToggleSwitch(QWidget):
         self.toggled.emit(on)
 
     def _ss(self) -> str:
-        track = C_ACCENT if self._on else C_BORDER
-        thumb = C_TEXT if self._on else C_TEXT_MUTED
-        pos = "right: 2px" if self._on else "left: 2px"
+        import ui.theme as _theme
+        track = _theme.C_ACCENT if self._on else _theme.C_CONTROL_BORDER
         return (
             f"QWidget {{ background: transparent; }}"
             f"QWidget QLabel {{ background: {track}; border-radius: 9px; "
@@ -1559,15 +1746,17 @@ class ToggleSwitch(QWidget):
 
     def paintEvent(self, event):
         super().paintEvent(event)
+        import ui.theme as _theme
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         # Track
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(C_ACCENT if self._on else C_BORDER))
+        p.setBrush(QColor(_theme.C_ACCENT if self._on else _theme.C_CONTROL_BORDER))
         p.drawRoundedRect(0, 0, 36, 20, 10, 10)
         # Thumb
         thumb_x = 18 if self._on else 2
-        p.setBrush(QColor(C_TEXT if self._on else C_TEXT_MUTED))
+        thumb_color = "#ffffff" if self._on else (_theme.C_ELEVATED_BG if _theme.is_light_theme() else _theme.C_TEXT_MUTED)
+        p.setBrush(QColor(thumb_color))
         p.drawEllipse(thumb_x, 2, 16, 16)
 
     def mousePressEvent(self, event):
@@ -1672,10 +1861,10 @@ class SubtitleStyleEditor(QWidget):
             self._one_word_body.setEnabled(False)
             self._one_word_body.setVisible(False)
             self._lbl_ow_badge.setText("PRO")
-            self._lbl_ow_badge.setStyleSheet(
+            self._lbl_ow_badge.setStyleSheet(translate_qss_for_theme(
                 "font-size: 9.5px; font-weight: 700; color: #e5993e; background: #382c1e; "
                 "border: 1px solid #5a4224; border-radius: 3px; padding: 1px 6px;"
-            )
+            ))
             self._lbl_ow_badge.setVisible(True)
             self._sec_one_word.setToolTip("Phụ đề theo từ chỉ có ở gói Pro")
         else:
@@ -1741,10 +1930,10 @@ class SubtitleStyleEditor(QWidget):
         if not self._one_word_locked:
             if active:
                 self._lbl_ow_badge.setText("BẬT")
-                self._lbl_ow_badge.setStyleSheet(
+                self._lbl_ow_badge.setStyleSheet(translate_qss_for_theme(
                     "font-size: 9.5px; font-weight: 700; color: #4ea87a; background: #1c2e26; "
                     "border: 1px solid #2b4739; border-radius: 3px; padding: 1px 6px;"
-                )
+                ))
                 self._lbl_ow_badge.setVisible(True)
             else:
                 self._lbl_ow_badge.setVisible(False)
@@ -1976,11 +2165,26 @@ class SubtitleStyleEditor(QWidget):
         self._preview = LiveFramePreview()
         self._preview.setMinimumWidth(320)
         self._preview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._preview.subtitleMoved.connect(self._on_preview_subtitle_moved)
 
         root.addWidget(self._ctrl, 1)
         root.addWidget(self._preview, 1)
 
         self._set_alignment_button(2)
+
+    def _on_preview_subtitle_moved(self, alignment: int, margin_v: int, margin_l: int, margin_r: int):
+        """Sync Layout spinboxes and alignment grid when user drags subtitle directly on preview."""
+        if self._loading:
+            return
+        self._loading = True
+        try:
+            self._set_alignment_button(alignment)
+            self._spn_margin_v.setValue(int(margin_v))
+            self._spn_margin_l.setValue(int(margin_l))
+            self._spn_margin_r.setValue(int(margin_r))
+        finally:
+            self._loading = False
+        self._on_changed()
 
     def hide_preset_bar(self):
         if hasattr(self, "_preset_bar"):
@@ -2751,21 +2955,21 @@ class SubtitleStyleEditor(QWidget):
         lbl_vm = QLabel("Lề dọc")
         lbl_vm.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 11px;")
         lay.addWidget(lbl_vm, 2, 0)
-        self._spn_margin_v = self._spin(0, 500, 50, 5, "px", 60)
+        self._spn_margin_v = self._spin(0, 1200, 50, 5, "px", 60)
         self._spn_margin_v.valueChanged.connect(self._on_changed)
         lay.addWidget(self._spn_margin_v, 2, 1)
 
         lbl_lm = QLabel("Lề trái")
         lbl_lm.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 11px;")
         lay.addWidget(lbl_lm, 3, 0)
-        self._spn_margin_l = self._spin(0, 200, 20, 5, "px", 60)
+        self._spn_margin_l = self._spin(0, 1200, 20, 5, "px", 60)
         self._spn_margin_l.valueChanged.connect(self._on_changed)
         lay.addWidget(self._spn_margin_l, 3, 1)
 
         lbl_rm = QLabel("Lề phải")
         lbl_rm.setStyleSheet(f"color: {C_TEXT_MUTED}; font-size: 11px;")
         lay.addWidget(lbl_rm, 4, 0)
-        self._spn_margin_r = self._spin(0, 200, 20, 5, "px", 60)
+        self._spn_margin_r = self._spin(0, 1200, 20, 5, "px", 60)
         self._spn_margin_r.valueChanged.connect(self._on_changed)
         lay.addWidget(self._spn_margin_r, 4, 1)
 
@@ -2827,22 +3031,22 @@ class SubtitleStyleEditor(QWidget):
         return s
 
     def _cmb_style(self, height=26) -> str:
-        return (
+        return translate_qss_for_theme(
             f"QComboBox {{ background: {C_ELEVATED_BG}; color: {C_TEXT}; "
             f"border: 1px solid {C_BORDER}; border-radius: 4px; "
             f"padding: 0px 8px; font-size: 11px; height: {height}px; }}"
             f"QComboBox:hover {{ border-color: {C_ACCENT}; }}"
             f"QComboBox::drop-down {{ border: none; width: 18px; }}"
-            f"QComboBox::down-arrow {{ image: none; "
-            f"border-left: 3px solid transparent; border-right: 3px solid transparent; "
-            f"border-top: 4px solid {C_TEXT_MUTED}; }}"
+            f"QComboBox::down-arrow {{ image: none; width: 0px; height: 0px; "
+            f"border-left: 4px solid transparent; border-right: 4px solid transparent; "
+            f"border-top: 5px solid {C_TEXT_MUTED}; }}"
             f"QComboBox QAbstractItemView {{ background: {C_ELEVATED_BG}; "
             f"color: {C_TEXT}; border: 1px solid {C_BORDER}; "
             f"selection-background-color: {C_ACCENT}; font-size: 11px; }}"
         )
 
     def _icon_btn_style(self) -> str:
-        return (
+        return translate_qss_for_theme(
             f"QPushButton {{ background: {C_ELEVATED_BG}; color: {C_TEXT}; "
             f"border: 1px solid {C_BORDER}; border-radius: 4px; "
             f"font-size: 12px; padding: 0; }}"
@@ -2852,17 +3056,18 @@ class SubtitleStyleEditor(QWidget):
         )
 
     def _align_btn_style(self, active: bool) -> str:
-        bg = C_ACCENT if active else C_ELEVATED_BG
-        color = C_TEXT if active else C_TEXT_MUTED
-        border = C_ACCENT if active else C_BORDER
+        import ui.theme as _theme
+        bg = _theme.C_ACCENT if active else _theme.C_ELEVATED_BG
+        color = _theme.C_ACCENT_TEXT if active else _theme.C_TEXT_MUTED
+        border = _theme.C_ACCENT if active else _theme.C_BORDER
         return (
             f"QPushButton {{ background: {bg}; color: {color}; "
             f"border: 1px solid {border}; border-radius: 4px; "
             f"font-size: 12px; font-weight: {'bold' if active else 'normal'}; "
             f"padding: 0; }}"
-            f"QPushButton:hover {{ background: {C_HOVER}; border-color: {C_ACCENT}; }}"
-            f"QPushButton:focus {{ border: 2px solid {C_ACCENT}; }}"
-            f"QPushButton:disabled {{ color: #777b86; background: #191c26; border-color: #343845; }}"
+            f"QPushButton:hover {{ background: {_theme.C_HOVER}; border-color: {_theme.C_ACCENT}; color: {_theme.C_TEXT}; }}"
+            f"QPushButton:focus {{ border: 2px solid {_theme.C_ACCENT}; }}"
+            f"QPushButton:disabled {{ color: {_theme.C_TEXT_DIM}; background: {_theme.C_DISABLED_BG}; border-color: {_theme.C_BORDER}; }}"
         )
 
     # ------------------------------------------------------------------

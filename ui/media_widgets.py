@@ -206,35 +206,63 @@ class PairTable(QTableWidget):
                     item_idx.setCheckState(Qt.CheckState.Unchecked)
                 self.setItem(row, 0, item_idx)
 
+                import ui.theme as _theme
                 item_audio = self._cell(Path(pair.audio_path).name if pair.audio_path else "—")
-                item_audio.setForeground(QColor(C_TEXT))
+                item_audio.setForeground(QColor(_theme.C_TEXT))
                 self.setItem(row, 1, item_audio)
 
                 item_srt = self._cell(Path(pair.srt_path).name if pair.srt_path else "—")
-                item_srt.setForeground(QColor(C_TEXT_MUTED))
+                item_srt.setForeground(QColor(_theme.C_TEXT_MUTED))
                 self.setItem(row, 2, item_srt)
 
                 if not pair.audio_path:
                     status_text = "Thiếu media"
-                    status_color = QColor(C_DANGER)
+                    status_kind = "danger"
                 elif not pair.srt_path:
                     status_text = "Thiếu SRT"
-                    status_color = QColor(C_DANGER)
+                    status_kind = "danger"
                 elif pair.error == "Lệch file":
                     status_text = "Lệch file"
-                    status_color = QColor(C_WARNING)
+                    status_kind = "warning"
                 elif pair.matched:
                     status_text = "Khớp"
-                    status_color = QColor(C_SUCCESS)
+                    status_kind = "success"
                 else:
                     status_text = f"{pair.error}"
-                    status_color = QColor(C_DANGER)
+                    status_kind = "danger"
 
+                status_color_map = {
+                    "success": _theme.C_SUCCESS,
+                    "warning": _theme.C_WARNING,
+                    "danger": _theme.C_DANGER,
+                }
                 status_item = self._cell(status_text, center=True)
-                status_item.setForeground(status_color)
+                status_item.setData(Qt.ItemDataRole.UserRole + 1, status_kind)
+                status_item.setForeground(QColor(status_color_map[status_kind]))
                 self.setItem(row, 3, status_item)
         finally:
             self.blockSignals(False)
+
+    def retheme_items(self) -> None:
+        """Re-apply foreground colors on existing table cells after a live theme change."""
+        import ui.theme as _theme
+        status_color_map = {
+            "success": _theme.C_SUCCESS,
+            "warning": _theme.C_WARNING,
+            "danger": _theme.C_DANGER,
+        }
+        for row in range(self.rowCount()):
+            item_audio = self.item(row, 1)
+            if item_audio is not None:
+                item_audio.setForeground(QColor(_theme.C_TEXT))
+            item_srt = self.item(row, 2)
+            if item_srt is not None:
+                item_srt.setForeground(QColor(_theme.C_TEXT_MUTED))
+            status_item = self.item(row, 3)
+            if status_item is not None:
+                kind = status_item.data(Qt.ItemDataRole.UserRole + 1)
+                if kind in status_color_map:
+                    status_item.setForeground(QColor(status_color_map[kind]))
 
     @staticmethod
     def _cell(text: str, center: bool = False, checkable: bool = False) -> QTableWidgetItem:

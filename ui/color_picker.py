@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
 from ui.theme import (
     C_ACCENT,
     C_ACCENT_DIM,
+    C_ACCENT_HOVER,
     C_BG,
     C_BORDER,
     C_ELEVATED_BG,
@@ -31,7 +32,9 @@ from ui.theme import (
     C_SECTION_BG,
     C_TEXT,
     C_TEXT_MUTED,
+    retheme_widget_tree,
     spinbox_arrows_qss,
+    translate_qss_for_theme,
 )
 
 
@@ -77,6 +80,7 @@ class ColorPickerPopup(QDialog):
 
         self._build_ui()
         self._apply_initial_color()
+        retheme_widget_tree(self, include_root=True)
 
     # ---- Public API ----
 
@@ -307,6 +311,7 @@ class ColorPickerPopup(QDialog):
         lay.addWidget(lbl)
         color_sw = QLabel()
         color_sw.setFixedSize(50, 18)
+        color_sw.setProperty("_encomie_preserve_qss", True)
         color_sw.setStyleSheet(f"""
             background: {self._current_hex if is_current else self._prev_hex};
             border-radius: 3px;
@@ -330,7 +335,7 @@ class ColorPickerPopup(QDialog):
         return (
             f"QPushButton {{ background: {C_ACCENT}; color: #fff; "
             f"border: none; border-radius: 5px; font-size: 12px; font-weight: 600; }}"
-            f"QPushButton:hover {{ background: {C_ACCENT_DIM}; }}"
+            f"QPushButton:hover {{ background: {C_ACCENT_HOVER}; color: #fff; }}"
         )
 
     # ---- Color sync helpers ----
@@ -454,14 +459,20 @@ class ColorPickerPopup(QDialog):
     def show_at(self, button: QWidget):
         btn = button
         self._parent_button = button
-        pos = btn.mapToGlobal(btn.rect().bottomLeft())
-        screen = btn.screen().availableGeometry()
-        x = max(screen.left(), min(pos.x(), screen.right() - self.width()))
-        y = pos.y()
-        if y + self.height() > screen.bottom():
-            y = btn.mapToGlobal(btn.rect().topLeft()).y() - self.height()
-        self.move(x, y)
         self._apply_initial_color()
+        self.adjustSize()
+        popup_w = max(self.width(), self.sizeHint().width(), self.minimumWidth())
+        popup_h = max(self.height(), self.sizeHint().height())
+        screen = btn.screen().availableGeometry()
+        margin = 8
+        below_pos = btn.mapToGlobal(btn.rect().bottomLeft())
+        above_pos = btn.mapToGlobal(btn.rect().topLeft())
+        x = max(screen.left() + margin, min(below_pos.x(), screen.right() - popup_w - margin))
+        y = below_pos.y() + 4
+        if y + popup_h > screen.bottom() - margin:
+            y = above_pos.y() - popup_h - 4
+        y = max(screen.top() + margin, min(y, screen.bottom() - popup_h - margin))
+        self.move(x, y)
         self.show()
         self.activateWindow()
 
@@ -483,7 +494,7 @@ class ColorPickerButton(QPushButton):
         self._hex = hex_color.upper()
         self._popup: ColorPickerPopup | None = None
         self.setFixedHeight(28)
-        self.setMinimumWidth(92)
+        self.setMinimumWidth(100)
         self.setText(self._hex)
         self.setAccessibleName(f"Chọn màu {self._hex}")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -501,9 +512,9 @@ class ColorPickerButton(QPushButton):
         return self._hex
 
     def _button_style(self) -> str:
-        return (
+        return translate_qss_for_theme(
             f"QPushButton {{ background: {C_ELEVATED_BG}; border: 1px solid {C_BORDER}; "
-            f"border-radius: 5px; padding: 2px 4px 2px 36px; text-align: left; color: {C_TEXT}; "
+            f"border-radius: 5px; padding: 2px 6px 2px 30px; text-align: left; color: {C_TEXT}; "
             f"font-family: monospace; font-size: 10px; }}"
             f"QPushButton:hover {{ background: {C_HOVER}; border-color: {C_ACCENT}; }}"
             f"QPushButton:pressed {{ background: {C_ACCENT_DIM}; }}"
@@ -516,7 +527,7 @@ class ColorPickerButton(QPushButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         col = QColor(self._hex)
-        rect = QRect(6, 3, 24, 22)
+        rect = QRect(5, 4, 20, 20)
         p.setPen(QPen(QColor("#555555"), 1))
         p.setBrush(col)
         p.drawRoundedRect(rect, 3, 3)
