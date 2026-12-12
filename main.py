@@ -39,14 +39,28 @@ if sys.platform.startswith("win"):
 
     subprocess.Popen = _hidden_popen
 
+def _parse_cli_flags(argv: list[str]) -> tuple[str, bool, list[str]]:
+    """Extract EncoMie update flags while preserving all Qt CLI arguments."""
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--updated-from", dest="updated_from", default="", type=str)
+    parser.add_argument("--update-failed", dest="update_failed", action="store_true")
+    known, remaining = parser.parse_known_args(argv[1:])
+    qt_argv = [argv[0], *remaining] if argv else remaining
+    return str(known.updated_from or "").strip(), bool(known.update_failed), qt_argv
+
+
 def main():
+    updated_from, update_failed, qt_argv = _parse_cli_flags(sys.argv)
+
     # Keep the Qt GUI process unconstrained so UI stays responsive on P-cores
     # while child ffmpeg.exe render processes are isolated to the background
     # CPU set (E-cores / high-index cores) by core.render_coord.apply_cpu_limit.
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
-    app = QApplication(sys.argv)
+    app = QApplication(qt_argv)
     app.setApplicationName("EncoMie")
     app.setOrganizationName("EncoMie")
 
@@ -56,7 +70,7 @@ def main():
     if not app_icon.isNull():
         app.setWindowIcon(app_icon)
 
-    window = MainWindow()
+    window = MainWindow(updated_from=updated_from, update_failed=update_failed)
     if not app_icon.isNull():
         window.setWindowIcon(app_icon)
     window.show()

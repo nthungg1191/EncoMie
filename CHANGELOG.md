@@ -1,5 +1,107 @@
 # 📜 Nhật Ký Cập Nhật Phiên Bản (EncoMie Release Notes)
 
+## 🚀 Phiên bản 1.9.1 (Version 1.9.1 - Mặt Nạ Độ Mờ Opacity Mask Chuẩn Premiere Pro)
+*Ngày cập nhật: 12/12/2026*
+
+---
+
+### 🎭 1. Mặt nạ độ mờ (Opacity Mask — Ellipse & 4-Point Rectangle)
+- **Tách riêng mục `Độ mờ (Opacity)` chuẩn Premiere Pro:** Tách `Opacity` (`0–100%`) ra khỏi nhóm Biến đổi thành mục điều khiển độc lập với thanh công cụ tạo nhanh **◯ Ellipse** và **▭ 4-Point**, đồng bộ đầy đủ các thông số quen thuộc: **Mask Feather** (`0–500 px`), **Mask Opacity** (`0–100%`), **Mask Expansion** (`-200..+200 px`) và **Inverted** (đảo ngược khoét lỗ).
+- **Kéo thả trực tiếp trên Live Preview (1:1 WYSIWYG):** Hỗ trợ bật **Mask Path (Chỉnh Preview)** để kéo di chuyển tâm và co giãn 8 nút ngay trên cả 2 chế độ **Edit Sub** và **Scale Video**; tự động lưu/nạp vào `.emie` và giữ nguyên tốc độ render (< 0.5% CPU nhờ ghép mask PNG tĩnh qua `alphamerge` kết hợp mượt với `opacity`, `crop`, `chroma_key`, `luma_key`).
+
+### ⚡ 2. Tối ưu trải nghiệm Render Batch
+- **Gỡ bỏ bước tạo cache nền trước khi render (`Shared-BG Proxy Cache`):** Bắt đầu render ngay video đầu tiên mà không tốn nhiều GB ổ đĩa tạm hay chờ dựng nền trước, tận dụng trực tiếp đường ống **Vulkan GPU (`libplacebo` + `gblur_vulkan`)** và **Alpha-Loop Cache** siêu nhẹ.
+
+---
+
+## 🚀 Phiên bản 1.9.0 (Version 1.9.0 - Kiến Trúc Render Hybrid GPU Vulkan & Tự Động Hóa Phần Cứng)
+*Ngày cập nhật: 10/12/2026*
+
+---
+
+### ⚡ 1. Kiến trúc Render Hybrid 4 Giai Đoạn (Vượt tốc độ Media Encoder, giữ RAM nhẹ)
+- **Tăng tốc GPU Vulkan (`libplacebo` + `gblur_vulkan`):** Nâng cấp lõi xử lý lên **FFmpeg 9.1 Full**, tự động đẩy các tác vụ nặng nhất (`scale` 2K/4K, 3D LUT `.cube` chuẩn màu `lut_type=normalized`, làm mờ nền `gblur_vulkan`) lên GPU Vulkan và tự động lùi mượt về CPU trên máy không hỗ trợ.
+- **Render chia đoạn song song (`Chunked Parallel`):** Tự động chia video dài thành tối đa **3 đoạn song song** khi chạy 1 luồng / Ultra Turbo, tự cắt và đồng bộ phụ đề `.srt`/`.ass` chuẩn xác rồi ghép lossless + mux âm thanh 1 lần (tăng tốc **~2.6×** cho video có phụ đề `libass`).
+- **Cache Alpha-Loop & Gộp lớp tĩnh cấp Batch:** Tự động gộp các lớp ảnh PNG tĩnh liên tiếp thành 1 lớp và pre-bake 1 vòng lặp duy nhất (`ffv1 yuva420p`) cho các clip hiệu ứng ngắn (`≤ 45s`, kể cả hiệu ứng nền xanh chroma-key / luma-key / opacity 4K/1080p), tái sử dụng cho cả batch (tăng tốc **>3.5×** trên lớp hiệu ứng 4K).
+- **Cache nền dùng chung cấp Batch (`Shared-BG Proxy Cache`):** Tự động sơ chế nền nặng dùng chung (2K/4K, chỉnh màu LUT, làm mờ, zoom) 1 lần duy nhất cho cả batch trong khi vẫn giữ nguyên 100% logic chọn ngẫu nhiên thời điểm `bg_start` và làm chậm; tự động xóa sạch khi hoàn tất hoặc khi bấm Hủy render.
+- **Tối ưu bộ mã hóa GPU & I/O:** Hiệu chuẩn chất lượng nén NVENC (`-rc vbr -cq 26` H.264/HEVC, `-cq 30` AV1), stream-copy trực tiếp âm thanh `.m4a` AAC, ghi file xuất nguyên tử chống hỏng file và tự dọn thư mục tạm sau sự cố.
+
+### 🖥️ 2. Tự động quét phần cứng lọc Codec & Hướng dẫn tiếng Việt
+- **Hỗ trợ đa nền tảng GPU:** Bổ sung **AV1 NVENC (RTX 40/50)**, **Intel Quick Sync (QSV)** và **AMD Radeon (AMF)** bên cạnh NVIDIA NVENC và CPU (`libx264`/`libx265`).
+- **Tự lọc Codec tương thích:** Tự động nhận diện hãng GPU trên máy và kiểm tra nhanh codec chạy được ngay trên luồng nền (không làm chậm khởi động), tự ẩn các codec không hỗ trợ để tránh bấm nhầm gây lỗi.
+- **Tooltip tiếng Việt thân thiện:** Rê chuột vào từng tùy chọn trong mục **Codec xuất** sẽ hiển thị giải thích rõ ràng về tốc độ, độ nhẹ file và độ tương thích YouTube/TikTok/CapCut/Premiere.
+
+### 🛡️ 3. Tự kiểm tra tương thích & Nâng cấp FFmpeg an toàn trong ứng dụng
+- **Menu *Help → Kiểm Tra FFmpeg & GPU...*:** Hiển thị rõ đường dẫn `ffmpeg.exe` đang dùng, phiên bản, tình trạng hỗ trợ GPU Vulkan và đề xuất nâng cấp khi máy có GPU rời nhưng đang dùng bản FFmpeg rút gọn.
+- **Cài đặt bảo mật ký Ed25519 + SHA-256:** Hỗ trợ tải gói `ffmpeg_package` tách riêng từ manifest đã ký, lưu tại `%LOCALAPPDATA%\EncoMie\bin` kèm biên lai xác thực `ffmpeg_receipt.json` (chống giả mạo binary, không cần quyền Admin, không bị mất khi auto-update app) và áp dụng ngay lập tức không cần khởi động lại.
+
+---
+
+## 🚀 Phiên bản 1.8.5 (Version 1.8.5 - Ultra Turbo Mode & Giao Diện Sáng / Tối)
+*Ngày cập nhật: 08/12/2026*
+
+---
+
+### ⚡ 1. Chế độ Render Tốc Độ Tối Đa (Ultra Turbo Mode)
+- **Giải phóng toàn bộ sức mạnh CPU:** Đặt mức ưu tiên tiến trình FFmpeg lên `ABOVE_NORMAL_PRIORITY_CLASS`, mở khóa 100% luồng CPU (cả P-core lẫn E-core), tắt chế độ tiết kiệm năng lượng EcoQoS trên Windows 11 và giữ máy không ngủ khi đang render (`SystemAwakeGuard`).
+- **Khóa độc quyền 1 luồng toàn máy (`UltraTurboLease`):** Đảm bảo tại mọi thời điểm chỉ có duy nhất **1 tiến trình FFmpeg** chạy ở chế độ Ultra Turbo, tự động khóa số luồng đồng thời về `1` khi bật để tránh tranh chấp tài nguyên và quá nhiệt.
+- **Popup cảnh báo xác nhận & mở rộng quyền dùng:** Hiển thị cảnh báo rõ về nhiệt độ/tải hệ thống trước khi bật và mở khả dụng cho cả gói **Free** lẫn **Pro**.
+
+### ☀️ 2. Chuyển đổi Giao diện Sáng / Tối (Dark & Light UI)
+- **Bảng màu Studio Daylight cân chỉnh tương phản:** Hỗ trợ chuyển đổi tức thì giữa **Dark UI (Broadcast Carbon)** và **Light UI (Studio Daylight)** qua nút nhanh ở góc phải thanh menu hoặc **View → Chuyển Giao Diện Sáng / Tối** (`Ctrl+Shift+T`), tự động lưu lựa chọn vào `settings.json` và đồng bộ thanh tiêu đề Windows 10/11.
+- **Hiệu ứng chuyển cảnh Cross-Fade mượt mà (180ms):** Khóa repaint nguyên tử kết hợp lớp phủ mờ dần `OutCubic` và tối ưu cập nhật nền theo lô cho các tab ẩn, giảm thời gian chuyển đổi từ ~2,4 giây xuống ~0,2 giây.
+- **Bảo toàn độ chính xác màu Video & Phụ đề:** Giữ nguyên nền tối cho khung `LiveFramePreview`, `VideoLayoutPreview`, `SubtitlePreviewWidget`, biểu đồ `CurveEditor` và các ô màu mẫu ở chế độ Sáng.
+
+### 🛠️ 3. Tinh chỉnh Giao diện & Trải nghiệm
+- Chuyển cụm thông số tốc độ nền `Chậm min / Chậm max` từ tab **Xuất** về đúng mục **Lớp → Nền**.
+- Sửa hộp thoại `ColorPickerPopup` tự động kẹp vào vùng màn hình khả dụng (bật lên phía trên khi mở gần taskbar) và mở rộng nút `ColorPickerButton` để không bị cắt ký tự cuối mã HEX.
+- Sửa mũi tên dropdown `Phông chữ` và đồng bộ `QPalette` giúp tab **Xuất** luôn hiển thị đúng nền tối ở Dark UI.
+
+---
+
+## Patch 1.8.3 
+*Ngày cập nhật: 8/12/2026
+
+--1.Bổ sung thêm khả di di chuyển đa hướng thay vì trên dưới như hiện tại.
+--2. sửa lại giao diện cho đồng nhất của 1 chức năng. 
+
+## 🚀 Phiên bản 1.8.2 (Version 1.8.2 - Kéo Thả Phụ Đề Trực Tiếp Trên Preview)
+*Ngày cập nhật: 08/12/2026*
+
+---
+
+### 🖱️ 1. Di chuyển dòng phụ đề trực tiếp trên khung Preview
+- **Kéo–thả trực quan 1:1:** Giờ có thể rê chuột vào dòng phụ đề ngay trên khung **Live Preview** (con trỏ bàn tay + khung hướng dẫn đứt nét) và kéo trực tiếp lên/xuống (và trái/phải với phụ đề căn lề trái/phải) thay vì phải gõ tay số pixel trong ô Lề dọc / Lề trái / Lề phải.
+- **Tự đồng bộ 2 chiều:** Mọi thao tác kéo thả đều hiển thị nhãn tọa độ tức thì (`Lề dọc: XXpx`), tự cập nhật ngược lại các ô thông số `Lề dọc` / `Lề trái` / `Lề phải` + lưới vị trí 3×3 và khớp 1:1 với bản xuất FFmpeg/ASS.
+- **Chuyển mượt từ vị trí Giữa (Middle):** Kéo phụ đề đang ở hàng giữa lên/xuống sẽ tự chuyển neo sang Trên/Dưới mà không bị giật vị trí.
+
+---
+
+## 🚀 Phiên bản 1.8.1 (Version 1.8.1 - Auto-Update, Word-by-Word Subtitles & Lumetri Color)
+*Ngày cập nhật: 08/12/2026*
+
+---
+
+### 🔄 1. Hệ thống Tự động Cập nhật Bảo mật (Auto-Update)
+- **Kiến trúc xác thực đa lớp (Fail-Closed):** Tách riêng khóa ký phát hành **Ed25519 giữ offline** (`scripts/sign_release.py`, `_UPDATE_PUBLIC_KEY_B64` trong `core/security.py`), độc lập hoàn toàn với khóa License. Xác thực chữ ký manifest, chống hạ cấp phiên bản (`new > current`), chống cross-channel replay, giới hạn HTTPS + allowlist tên miền ở mọi bước redirect, kiểm tra `SHA-256` & giới hạn dung lượng khi tải, giải nén chống Zip-Slip/symlink/ADS.
+- **Trình cập nhật nguyên tử & tự động Rollback (`EncomieUpdater.exe`):** Tách thành helper stdlib riêng biệt (`updater_entry.py`), chờ ứng dụng thoát hẳn, xác thực lại `exe_sha256` trước và sau khi thay file, bảo toàn tuyệt đối `bin/` (FFmpeg), `presets/`, `settings.json` và `%APPDATA%\EncoMie`, tự động khôi phục từ `_update_backup/` nếu có lỗi I/O và hạ quyền (de-elevate) khi khởi động lại sau UAC.
+- **Tối ưu dung lượng tải & Hạ tầng server:** `build_nuitka.py` xuất tách 2 gói `_Update.zip` *(không kèm `bin/` ~193 MB)* và `_Full.zip`; Cloudflare Worker bổ sung `GET /api/update/latest` (đọc từ KV, **0 lượt đọc D1**) và `PUT /api/admin/update-manifest`.
+- **Giao diện thân thiện:** Thêm mục **Help → Kiểm Tra Cập Nhật...**, badge `Cập nhật vX.Y.Z` trên thanh menu, hộp thoại `UpdateDialog` hiển thị changelog tiếng Việt, tự động khóa nút cập nhật khi đang render và thực thi chặt các bản vá `mandatory`.
+
+### 🗣️ 2. Phụ đề Word-by-Word (Highlight & Hiện dần từng từ)
+- **2 chế độ mới dựa trên phân tích sóng giọng đọc (`core/word_aligner.py`):**
+  - **Highlight từng từ trên cả câu:** Giữ nguyên cụm câu, tự động đổi trực tiếp màu chữ của từ đang đọc (không dùng hộp nền từng từ), hỗ trợ làm mờ từ chưa đọc tới và gom cụm thông minh theo dấu câu / khoảng lặng.
+  - **Hiện dần từng từ:** Các từ xuất hiện nối tiếp theo giọng đọc, tùy chọn tô nổi từ mới nhất và cố định vị trí dòng tránh giật ngang.
+- **5 Preset mẫu thiết kế sẵn:** `Highlight Hormozi (Pro)`, `Highlight Cam Dim (Pro)`, `Highlight Kinh Di Mint (Pro)`, `Hien Dan Ke Chuyen (Pro)`, `Hien Dan Kinh Di (Pro)` kèm **Nghe thử 60s** thời gian thực khớp 1:1 giữa Preview và bản xuất ASS/FFmpeg.
+
+### 🎨 3. Chỉnh màu Lumetri Color (Lite)
+- Bổ sung bảng chỉnh màu chuyên dụng (`ui/color_grade_panel.py`, `core/color_lut.py`, `core/color_preview.py`) hỗ trợ Exposure, Contrast, Highlights, Shadows, Saturation, Temperature, Tint, Curves với độ khớp cao giữa Live Preview và filter FFmpeg.
+
+### 🔐 4. Củng cố Bảo mật, Quota & Ổn định (Wave 3)
+- Ghi file cấu hình/cache nguyên tử (`atomic_write_json` + `file_lock`), chống race condition khi reserve/refund render quota, đồng bộ khóa quyền Free/Pro fail-closed và bảo vệ chống tua ngược đồng hồ khi chạy offline.
+
+---
+
 ## 🚀 Phiên bản 1.6 (Version 1.6 - License Hardening, Subtitle Fidelity & Performance)
 *Ngày cập nhật: 04/09/2026*
 

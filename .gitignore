@@ -5,6 +5,7 @@
 *.lock
 
 /tools
+/bin
 /Subtitle
 /.temp_srt
 
@@ -26,3 +27,5 @@ html.html
 ISSUE_RESOLUTION_LOG.md
 RELATED_BUGS_REPORT.md
 *.md
+
+txt.txt

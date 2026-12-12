@@ -8,6 +8,8 @@ from pathlib import Path
 from core.version import APP_NAME, APP_VERSION
 
 ENTRY = "main.py"
+UPDATER_ENTRY = "updater_entry.py"
+UPDATER_EXE_NAME = "EncomieUpdater.exe"
 ICON_PATH = "Asset/Img/Logo.ico"
 DATA_DIRS = ("Asset", "presets")
 HIDDEN_PACKAGES = ("nacl",)
@@ -21,7 +23,9 @@ HIDDEN_MODULES = (
     "core.app_paths",
     "core.word_aligner",
     "core.color_preview",
+    "core.color_lut",
     "core.curves",
+    "core.updater",
     "PyQt6.QtMultimedia",
     "ui.color_grade_panel",
     "ui.curve_editor",
@@ -31,6 +35,7 @@ HIDDEN_MODULES = (
     "ui.color_picker",
     "ui.media_widgets",
     "ui.layer_canvas_utils",
+    "ui.update_dialog",
 )
 QT_PLUGINS = ("sensible", "multimedia")
 REQUIRED_BINARIES = ("ffmpeg.exe", "ffprobe.exe")

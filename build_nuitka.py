@@ -27,6 +27,7 @@ import os
 import sys
 import time
 import shutil
+import hashlib
 import tempfile
 import subprocess
 from pathlib import Path
@@ -40,6 +41,8 @@ from packaging_manifest import (
     HIDDEN_PACKAGES,
     ICON_PATH,
     QT_PLUGINS,
+    UPDATER_ENTRY,
+    UPDATER_EXE_NAME,
     ensure_required_binaries,
 )
 
@@ -175,6 +178,67 @@ def run_nuitka(build_dir: Path, onefile: bool) -> Path:
     raise SystemExit(f"Nuitka .dist folder not found under {build_dir}")
 
 
+def sha256_file(path: Path) -> str:
+    """Return lowercase SHA-256 hex digest of a file."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def build_updater_nuitka_cmd(build_dir: Path) -> list[str]:
+    """Build Nuitka command for the tiny stdlib-only EncomieUpdater.exe."""
+    return [
+        sys.executable, "-m", "nuitka",
+        "--onefile",
+        "--assume-yes-for-downloads",
+        "--windows-console-mode=disable",
+        f"--windows-icon-from-ico={ICON_PATH}",
+        "--python-flag=no_asserts",
+        "--python-flag=no_docstrings",
+        f"--company-name={APP_NAME}",
+        f"--product-name={APP_NAME} Updater",
+        f"--file-version={APP_VERSION}",
+        f"--product-version={APP_VERSION}",
+        f"--file-description={APP_NAME} Auto-Updater",
+        f"--output-dir={build_dir}",
+        f"--output-filename={UPDATER_EXE_NAME}",
+        "--remove-output",
+        UPDATER_ENTRY,
+    ]
+
+
+def run_updater_nuitka(build_dir: Path) -> Path:
+    """Compile updater_entry.py into standalone EncomieUpdater.exe."""
+    updater_build_dir = build_dir / "updater"
+    updater_build_dir.mkdir(parents=True, exist_ok=True)
+    cmd = build_updater_nuitka_cmd(updater_build_dir)
+
+    print("  " + " ".join(cmd), flush=True)
+    for attempt in (1, 2):
+        result = subprocess.run(cmd)
+        if result.returncode == 0:
+            break
+        if attempt == 1:
+            print("[warn] Updater Nuitka build failed (often a transient file lock); "
+                  "killing builders, cleaning, retrying once...", flush=True)
+            kill_stale_builders()
+            time.sleep(3)
+            robust_rmtree(updater_build_dir)
+            updater_build_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            raise SystemExit("Updater Nuitka build failed twice — see output above.")
+
+    produced = updater_build_dir / UPDATER_EXE_NAME
+    if not produced.exists():
+        raise SystemExit(f"Expected {produced} not found.")
+    return produced
+
+
 def main() -> None:
     root = Path(__file__).resolve().parent
     os.chdir(root)
@@ -209,7 +273,10 @@ def main() -> None:
     step("Compiling with Nuitka (this takes a while)")
     produced = run_nuitka(build_dir, onefile)
 
-    step(f"Assembling {output_dir / 'dist'} + FFmpeg")
+    step(f"Compiling standalone updater ({UPDATER_EXE_NAME})")
+    produced_updater = run_updater_nuitka(build_dir)
+
+    step(f"Assembling {output_dir / 'dist'} (app + {UPDATER_EXE_NAME})")
     dist_root = output_dir / "dist" / APP_NAME
     dist_root.mkdir(parents=True, exist_ok=True)
 
@@ -223,6 +290,17 @@ def main() -> None:
             else:
                 shutil.copy2(item, target)
 
+    shutil.copy2(produced_updater, dist_root / UPDATER_EXE_NAME)
+    print(f"[INFO] Copied updater -> {dist_root / UPDATER_EXE_NAME}")
+
+    step(f"Creating update ZIP (without bin/) -> {APP_NAME}_v{VERSION}_Windows_Update.zip")
+    update_zip_base = output_dir / f"{APP_NAME}_v{VERSION}_Windows_Update"
+    update_zip_path = output_dir / f"{APP_NAME}_v{VERSION}_Windows_Update.zip"
+    if update_zip_path.exists():
+        update_zip_path.unlink()
+    shutil.make_archive(str(update_zip_base), "zip", output_dir / "dist", APP_NAME)
+
+    step(f"Copying FFmpeg into {dist_root / 'bin'}")
     src_bin = root / "bin"
     if src_bin.exists():
         shutil.copytree(src_bin, dist_root / "bin", dirs_exist_ok=True)
@@ -230,18 +308,34 @@ def main() -> None:
     else:
         print("[WARNING] bin/ not found — place ffmpeg.exe / ffprobe.exe manually.")
 
-    step("Creating distribution ZIP")
-    zip_base = output_dir / f"{APP_NAME}_Windows_nuitka"
-    if zip_base.with_suffix(".zip").exists():
-        zip_base.with_suffix(".zip").unlink()
-    shutil.make_archive(str(zip_base), "zip", output_dir / "dist", APP_NAME)
+    step(f"Creating full distribution ZIP -> {APP_NAME}_v{VERSION}_Windows_Full.zip")
+    full_zip_base = output_dir / f"{APP_NAME}_v{VERSION}_Windows_Full"
+    full_zip_path = output_dir / f"{APP_NAME}_v{VERSION}_Windows_Full.zip"
+    if full_zip_path.exists():
+        full_zip_path.unlink()
+    shutil.make_archive(str(full_zip_base), "zip", output_dir / "dist", APP_NAME)
 
     step("Cleaning temp build dir")
     robust_rmtree(build_dir)
 
+    app_exe_path = dist_root / f"{APP_NAME}.exe"
+    update_zip_size = update_zip_path.stat().st_size
+    update_zip_sha256 = sha256_file(update_zip_path)
+    app_exe_size = app_exe_path.stat().st_size
+    app_exe_sha256 = sha256_file(app_exe_path)
+
     print(f"\n[SUCCESS] Nuitka build complete.")
-    print(f"  App: {dist_root / (APP_NAME + '.exe')}")
-    print(f"  Zip: {zip_base}.zip")
+    print(f"  App:        {app_exe_path}")
+    print(f"  Updater:    {dist_root / UPDATER_EXE_NAME}")
+    print(f"  Update Zip: {update_zip_path}")
+    print(f"  Full Zip:   {full_zip_path}")
+    print("\n[RELEASE ARTIFACT METADATA]")
+    print(f"  {update_zip_path.name}:")
+    print(f"    size:   {update_zip_size} bytes")
+    print(f"    sha256: {update_zip_sha256}")
+    print(f"  {app_exe_path.name}:")
+    print(f"    size:   {app_exe_size} bytes")
+    print(f"    sha256: {app_exe_sha256}")
     print("\n>> Test the .exe end to end (activate a licence + run a full render)")
     print(">> and scan it with your AV before distributing.")
 
