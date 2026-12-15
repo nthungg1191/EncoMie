@@ -566,8 +566,8 @@ class VideoLayerConfigWidget(QWidget):
         )
         self.spn_chroma_blend.valueChanged.connect(self._on_changed)
         self.spn_chroma_spill = SliderSpinBox(
-            "Tràn màu:", minimum=0.00, maximum=1.00, step=0.01, default=0.00,
-            tooltip="Khử ám xanh/xanh dương trên viền chủ thể (double-click để reset)",
+            "Tràn màu:", minimum=0.00, maximum=1.00, step=0.01, default=0.50,
+            tooltip="Khử ám xanh lá/xanh dương trên viền chủ thể (tự động tắt với nền đen/trắng; double-click để reset)",
         )
         self.spn_chroma_spill.valueChanged.connect(self._on_changed)
         chroma_lay.addWidget(self.spn_chroma_sim)
@@ -961,7 +961,7 @@ class VideoLayerConfigWidget(QWidget):
             self.spn_chroma_sim.setValue(getattr(cfg_obj, "chroma_key_similarity", 0.38))
             self.spn_chroma_blend.setValue(getattr(cfg_obj, "chroma_key_blend", 0.08))
             self.set_chroma_color(getattr(cfg_obj, "chroma_key_color", "#00FF00"))
-            self.spn_chroma_spill.setValue(getattr(cfg_obj, "chroma_key_spill", 0.0))
+            self.spn_chroma_spill.setValue(getattr(cfg_obj, "chroma_key_spill", 0.50))
             self.chroma_params_frame.setVisible(self.chk_chroma_enabled.isChecked())
 
             self.chk_luma_enabled.setChecked(getattr(cfg_obj, "luma_key_enabled", False))

@@ -18,9 +18,22 @@ _LUMA_YR = tuple(int(round((65.481 / 255.0) * v * 65536)) for v in range(256))
 _LUMA_YG = tuple(int(round((128.553 / 255.0) * v * 65536)) for v in range(256))
 _LUMA_YB = tuple((16 << 16) + 32768 + int(round((24.966 / 255.0) * v * 65536)) for v in range(256))
 
+_SQRT2 = 1.4142135623730951
 _SQRT3 = 1.7320508075688772
 _CHROMA_NORM_SCALE = 255.0 * _SQRT3
 _INV_CHROMA_NORM = 1.0 / _CHROMA_NORM_SCALE
+_CHROMA_UV_NORM_SCALE = 255.0 * _SQRT2
+_INV_CHROMA_UV_NORM = 1.0 / _CHROMA_UV_NORM_SCALE
+
+# Precomputed fixed-point BT.601 full-range Cb/Cr LUTs (scaled by 2^16) matching FFmpeg vf_chromakey.c:
+# U = 128 + (-0.168736*R - 0.331264*G + 0.500000*B)
+# V = 128 + ( 0.500000*R - 0.418688*G - 0.081312*B)
+_UV_UR = tuple(int(round(-0.168736 * v * 65536)) for v in range(256))
+_UV_UG = tuple(int(round(-0.331264 * v * 65536)) for v in range(256))
+_UV_UB = tuple((128 << 16) + 32768 + int(round(0.500000 * v * 65536)) for v in range(256))
+_UV_VR = tuple(int(round(0.500000 * v * 65536)) for v in range(256))
+_UV_VG = tuple(int(round(-0.418688 * v * 65536)) for v in range(256))
+_UV_VB = tuple((128 << 16) + 32768 + int(round(-0.081312 * v * 65536)) for v in range(256))
 
 
 def _get_key_base_image(img: QImage) -> QImage:
@@ -165,39 +178,18 @@ def apply_chroma_key(
     except Exception:
         return scaled_img
 
-    hex_val = color.lstrip("#")
-    if len(hex_val) == 6:
-        tr_i = int(hex_val[0:2], 16)
-        tg_i = int(hex_val[2:4], 16)
-        tb_i = int(hex_val[4:6], 16)
-    else:
-        tr_i, tg_i, tb_i = 0, 255, 0
+    from core.video_processor import (
+        classify_chroma_key_color,
+        map_chromakey_uv_params,
+        parse_chroma_key_color,
+    )
 
-    # Precomputed 256-entry squared channel-difference LUTs (integer RGB 0..255)
-    dr2 = tuple((v - tr_i) * (v - tr_i) for v in range(256))
-    dg2 = tuple((v - tg_i) * (v - tg_i) for v in range(256))
-    db2 = tuple((v - tb_i) * (v - tb_i) for v in range(256))
-
-    # Match FFmpeg `colorkey` Euclidean RGB distance normalized by sqrt(3) into [0, 1]
+    tr_i, tg_i, tb_i, _ = parse_chroma_key_color(color)
+    chroma_mode, spill_type = classify_chroma_key_color(color)
     sim_val = float(similarity)
     blend_val = float(blend)
-    has_blend = blend_val > 0.001
-    has_spill = spill > 0.001
-
-    sim_scaled = max(0.0, sim_val) * _CHROMA_NORM_SCALE
-    sim_sq = sim_scaled * sim_scaled
-    outer_scaled = max(0.0, sim_val + blend_val) * _CHROMA_NORM_SCALE
-    outer_sq = outer_scaled * outer_scaled
-    inv_norm = _INV_CHROMA_NORM
-    inv_blend = (1.0 / blend_val) if has_blend else 0.0
-
-    # Dominant channel for despill (hoisted outside pixel loop)
-    if tg_i >= tr_i and tg_i >= tb_i:
-        max_c = "g"
-    elif tb_i >= tr_i and tb_i >= tg_i:
-        max_c = "b"
-    else:
-        max_c = "r"
+    spill = max(0.0, min(1.0, float(spill or 0.0)))
+    has_spill = (spill > 0.001) and (spill_type in ("green", "blue"))
 
     row_bytes = width << 2
     data = bytearray(buf)
@@ -207,7 +199,142 @@ def apply_chroma_key(
         row_ranges = tuple((row, row + row_bytes) for row in range(0, height * bpl, bpl))
 
     # In Format_ARGB32: bytes are ordered B, G, R, A on little-endian
-    if not has_spill:
+    if chroma_mode == "chromakey":
+        # Match FFmpeg `chromakey` (BT.601 UV Euclidean distance normalized by 255*sqrt(2))
+        uv_sim, uv_blend = map_chromakey_uv_params(sim_val, blend_val)
+        has_blend = uv_blend > 0.001
+        sim_scaled = uv_sim * _CHROMA_UV_NORM_SCALE
+        sim_sq = sim_scaled * sim_scaled
+        outer_scaled = (uv_sim + uv_blend) * _CHROMA_UV_NORM_SCALE
+        outer_sq = outer_scaled * outer_scaled
+        inv_norm = _INV_CHROMA_UV_NORM
+        inv_blend = (1.0 / uv_blend) if has_blend else 0.0
+
+        ku = (_UV_UR[tr_i] + _UV_UG[tg_i] + _UV_UB[tb_i]) >> 16
+        kv = (_UV_VR[tr_i] + _UV_VG[tg_i] + _UV_VB[tb_i]) >> 16
+        ur, ug, ub = _UV_UR, _UV_UG, _UV_UB
+        vr, vg, vb = _UV_VR, _UV_VG, _UV_VB
+
+        if not has_spill:
+            if has_blend:
+                for start, end in row_ranges:
+                    for i in range(start, end, 4):
+                        b = data[i]
+                        g = data[i + 1]
+                        r = data[i + 2]
+                        du = ((ur[r] + ug[g] + ub[b]) >> 16) - ku
+                        dv = ((vr[r] + vg[g] + vb[b]) >> 16) - kv
+                        d2 = du * du + dv * dv
+                        if d2 < sim_sq:
+                            data[i + 3] = 0
+                        elif d2 < outer_sq:
+                            cd = (d2 ** 0.5) * inv_norm
+                            alpha = int(data[i + 3] * (cd - uv_sim) * inv_blend)
+                            data[i + 3] = 0 if alpha < 0 else (255 if alpha > 255 else alpha)
+            else:
+                for start, end in row_ranges:
+                    for i in range(start, end, 4):
+                        b = data[i]
+                        g = data[i + 1]
+                        r = data[i + 2]
+                        du = ((ur[r] + ug[g] + ub[b]) >> 16) - ku
+                        dv = ((vr[r] + vg[g] + vb[b]) >> 16) - kv
+                        if du * du + dv * dv < sim_sq:
+                            data[i + 3] = 0
+        elif spill_type == "green":
+            if has_blend:
+                for start, end in row_ranges:
+                    for i in range(start, end, 4):
+                        b = data[i]
+                        g = data[i + 1]
+                        r = data[i + 2]
+                        du = ((ur[r] + ug[g] + ub[b]) >> 16) - ku
+                        dv = ((vr[r] + vg[g] + vb[b]) >> 16) - kv
+                        d2 = du * du + dv * dv
+                        if d2 < sim_sq:
+                            data[i + 3] = 0
+                            continue
+                        if d2 < outer_sq:
+                            cd = (d2 ** 0.5) * inv_norm
+                            alpha = int(data[i + 3] * (cd - uv_sim) * inv_blend)
+                            alpha = 0 if alpha < 0 else (255 if alpha > 255 else alpha)
+                            data[i + 3] = alpha
+                            if alpha == 0:
+                                continue
+                        elif data[i + 3] == 0:
+                            continue
+                        tg_spill = (r + b) >> 1
+                        if g > tg_spill:
+                            data[i + 1] = int(g - (g - tg_spill) * spill)
+            else:
+                for start, end in row_ranges:
+                    for i in range(start, end, 4):
+                        b = data[i]
+                        g = data[i + 1]
+                        r = data[i + 2]
+                        du = ((ur[r] + ug[g] + ub[b]) >> 16) - ku
+                        dv = ((vr[r] + vg[g] + vb[b]) >> 16) - kv
+                        if du * du + dv * dv < sim_sq:
+                            data[i + 3] = 0
+                            continue
+                        if data[i + 3] > 0:
+                            tg_spill = (r + b) >> 1
+                            if g > tg_spill:
+                                data[i + 1] = int(g - (g - tg_spill) * spill)
+        else:  # spill_type == "blue"
+            if has_blend:
+                for start, end in row_ranges:
+                    for i in range(start, end, 4):
+                        b = data[i]
+                        g = data[i + 1]
+                        r = data[i + 2]
+                        du = ((ur[r] + ug[g] + ub[b]) >> 16) - ku
+                        dv = ((vr[r] + vg[g] + vb[b]) >> 16) - kv
+                        d2 = du * du + dv * dv
+                        if d2 < sim_sq:
+                            data[i + 3] = 0
+                            continue
+                        if d2 < outer_sq:
+                            cd = (d2 ** 0.5) * inv_norm
+                            alpha = int(data[i + 3] * (cd - uv_sim) * inv_blend)
+                            alpha = 0 if alpha < 0 else (255 if alpha > 255 else alpha)
+                            data[i + 3] = alpha
+                            if alpha == 0:
+                                continue
+                        elif data[i + 3] == 0:
+                            continue
+                        tb_spill = (r + g) >> 1
+                        if b > tb_spill:
+                            data[i] = int(b - (b - tb_spill) * spill)
+            else:
+                for start, end in row_ranges:
+                    for i in range(start, end, 4):
+                        b = data[i]
+                        g = data[i + 1]
+                        r = data[i + 2]
+                        du = ((ur[r] + ug[g] + ub[b]) >> 16) - ku
+                        dv = ((vr[r] + vg[g] + vb[b]) >> 16) - kv
+                        if du * du + dv * dv < sim_sq:
+                            data[i + 3] = 0
+                            continue
+                        if data[i + 3] > 0:
+                            tb_spill = (r + g) >> 1
+                            if b > tb_spill:
+                                data[i] = int(b - (b - tb_spill) * spill)
+    else:
+        # Match FFmpeg `colorkey` Euclidean RGB distance normalized by sqrt(3) into [0, 1]
+        # (used for black/white/neutral/non-green-blue backgrounds; no green/blue despill)
+        dr2 = tuple((v - tr_i) * (v - tr_i) for v in range(256))
+        dg2 = tuple((v - tg_i) * (v - tg_i) for v in range(256))
+        db2 = tuple((v - tb_i) * (v - tb_i) for v in range(256))
+        has_blend = blend_val > 0.001
+        sim_scaled = max(0.0, sim_val) * _CHROMA_NORM_SCALE
+        sim_sq = sim_scaled * sim_scaled
+        outer_scaled = max(0.0, sim_val + blend_val) * _CHROMA_NORM_SCALE
+        outer_sq = outer_scaled * outer_scaled
+        inv_norm = _INV_CHROMA_NORM
+        inv_blend = (1.0 / blend_val) if has_blend else 0.0
+
         if has_blend:
             for start, end in row_ranges:
                 for i in range(start, end, 4):
@@ -224,117 +351,6 @@ def apply_chroma_key(
                     d2 = db2[data[i]] + dg2[data[i + 1]] + dr2[data[i + 2]]
                     if d2 < sim_sq:
                         data[i + 3] = 0
-    elif max_c == "g":
-        if has_blend:
-            for start, end in row_ranges:
-                for i in range(start, end, 4):
-                    b = data[i]
-                    g = data[i + 1]
-                    r = data[i + 2]
-                    d2 = db2[b] + dg2[g] + dr2[r]
-                    if d2 < sim_sq:
-                        data[i + 3] = 0
-                        continue
-                    if d2 < outer_sq:
-                        cd = (d2 ** 0.5) * inv_norm
-                        alpha = int(data[i + 3] * (cd - sim_val) * inv_blend)
-                        alpha = 0 if alpha < 0 else (255 if alpha > 255 else alpha)
-                        data[i + 3] = alpha
-                        if alpha == 0:
-                            continue
-                    elif data[i + 3] == 0:
-                        continue
-                    tg_spill = (r + b) >> 1
-                    if g > tg_spill:
-                        data[i + 1] = int(g - (g - tg_spill) * spill)
-        else:
-            for start, end in row_ranges:
-                for i in range(start, end, 4):
-                    b = data[i]
-                    g = data[i + 1]
-                    r = data[i + 2]
-                    d2 = db2[b] + dg2[g] + dr2[r]
-                    if d2 < sim_sq:
-                        data[i + 3] = 0
-                        continue
-                    if data[i + 3] > 0:
-                        tg_spill = (r + b) >> 1
-                        if g > tg_spill:
-                            data[i + 1] = int(g - (g - tg_spill) * spill)
-    elif max_c == "b":
-        if has_blend:
-            for start, end in row_ranges:
-                for i in range(start, end, 4):
-                    b = data[i]
-                    g = data[i + 1]
-                    r = data[i + 2]
-                    d2 = db2[b] + dg2[g] + dr2[r]
-                    if d2 < sim_sq:
-                        data[i + 3] = 0
-                        continue
-                    if d2 < outer_sq:
-                        cd = (d2 ** 0.5) * inv_norm
-                        alpha = int(data[i + 3] * (cd - sim_val) * inv_blend)
-                        alpha = 0 if alpha < 0 else (255 if alpha > 255 else alpha)
-                        data[i + 3] = alpha
-                        if alpha == 0:
-                            continue
-                    elif data[i + 3] == 0:
-                        continue
-                    tb_spill = (r + g) >> 1
-                    if b > tb_spill:
-                        data[i] = int(b - (b - tb_spill) * spill)
-        else:
-            for start, end in row_ranges:
-                for i in range(start, end, 4):
-                    b = data[i]
-                    g = data[i + 1]
-                    r = data[i + 2]
-                    d2 = db2[b] + dg2[g] + dr2[r]
-                    if d2 < sim_sq:
-                        data[i + 3] = 0
-                        continue
-                    if data[i + 3] > 0:
-                        tb_spill = (r + g) >> 1
-                        if b > tb_spill:
-                            data[i] = int(b - (b - tb_spill) * spill)
-    else:  # max_c == "r"
-        if has_blend:
-            for start, end in row_ranges:
-                for i in range(start, end, 4):
-                    b = data[i]
-                    g = data[i + 1]
-                    r = data[i + 2]
-                    d2 = db2[b] + dg2[g] + dr2[r]
-                    if d2 < sim_sq:
-                        data[i + 3] = 0
-                        continue
-                    if d2 < outer_sq:
-                        cd = (d2 ** 0.5) * inv_norm
-                        alpha = int(data[i + 3] * (cd - sim_val) * inv_blend)
-                        alpha = 0 if alpha < 0 else (255 if alpha > 255 else alpha)
-                        data[i + 3] = alpha
-                        if alpha == 0:
-                            continue
-                    elif data[i + 3] == 0:
-                        continue
-                    tr_spill = (g + b) >> 1
-                    if r > tr_spill:
-                        data[i + 2] = int(r - (r - tr_spill) * spill)
-        else:
-            for start, end in row_ranges:
-                for i in range(start, end, 4):
-                    b = data[i]
-                    g = data[i + 1]
-                    r = data[i + 2]
-                    d2 = db2[b] + dg2[g] + dr2[r]
-                    if d2 < sim_sq:
-                        data[i + 3] = 0
-                        continue
-                    if data[i + 3] > 0:
-                        tr_spill = (g + b) >> 1
-                        if r > tr_spill:
-                            data[i + 2] = int(r - (r - tr_spill) * spill)
 
     buf[:] = data
     return scaled_img

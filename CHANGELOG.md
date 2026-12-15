@@ -1,5 +1,22 @@
 # 📜 Nhật Ký Cập Nhật Phiên Bản (EncoMie Release Notes)
 
+## 🚀 Phiên bản 1.9.2 (Version 1.9.2 - Nâng Cấp Xóa Nền Xanh Chuẩn Sạch & Giữ Nguyên Tốc Độ Render Khi Ẩn App)
+*Ngày cập nhật: 14/12/2026*
+
+---
+
+### 🟩 1. Nâng cấp chất lượng xóa nền xanh (Chroma Key) mịn & sạch viền
+- **Khử nền ở độ phân giải gốc trước khi thu nhỏ (`Key → Despill → Scale`):** Đảo thứ tự xử lý để loại bỏ hoàn toàn viền xanh răng cưa/ám cạnh do pha màu khi thu nhỏ layer độ phân giải cao (vòng lặp ngắn vẫn tận dụng FFV1 Alpha-Loop Cache nên không làm chậm render).
+- **Tự động dùng `chromakey` (YUV) cho phông xanh lá / xanh dương:** Xóa sạch phông xanh có ánh sáng không đều hoặc đổ bóng mà không ăn lẹm vào màu trắng/xám/chủ thể; tự động giữ `colorkey` (RGB) khi xóa nền đen/trắng/trung tính (như hiệu ứng tuyết rơi).
+- **Sửa lỗi khử ám màu (`Despill`) & đồng bộ 1:1 giữa Preview và Export:**
+  - Hiệu chuẩn đúng công thức cường độ `despill` của FFmpeg (`mix=0.5`, `green/blue=-spill`) khớp 1:1 với bản xem trước và đặt mặc định `Tràn màu = 0.50` cho layer mới (giữ nguyên giá trị cũ trên các file `.emie` đã lưu).
+  - Sửa lỗi tự chạy nhầm `despill=type=green` khi xóa nền đen (`#000000`) hoặc màu trung tính.
+
+### ⚡ 2. Giữ nguyên tốc độ Render khi ẩn ứng dụng xuống Taskbar (Chế độ thường)
+- **Tắt bóp xung EcoQoS cho chế độ `turbo` (1 luồng) và `balanced` (2 luồng):** Khi không bật Ultra Turbo và thu nhỏ EncoMie xuống taskbar, Windows 11 sẽ không còn tự hạ xung / đẩy `ffmpeg.exe` xuống E-core làm chậm render, trong khi vẫn giữ giới hạn 50%–65% CPU và mức ưu tiên `BELOW_NORMAL` để máy chạy mượt khi làm việc khác.
+
+---
+
 ## 🚀 Phiên bản 1.9.1 (Version 1.9.1 - Mặt Nạ Độ Mờ Opacity Mask Chuẩn Premiere Pro)
 *Ngày cập nhật: 12/12/2026*
 

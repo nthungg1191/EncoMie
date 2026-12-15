@@ -162,7 +162,7 @@ class ImageLayerConfig:
     chroma_key_similarity: float = 0.38
     chroma_key_blend: float = 0.08
     chroma_key_color: str = "#00FF00"
-    chroma_key_spill: float = 0.0
+    chroma_key_spill: float = 0.50
     # Luma Key: keys out a brightness band instead of a colour (Premiere-style
     # companion to chroma key above). Mutually exclusive with it in the UI;
     # threshold alone covers both ends (near 0 = key black, near 1 = key white).
@@ -1922,6 +1922,58 @@ def _is_video_path(path: str) -> bool:
     return Path(path).suffix.lower() in VIDEO_EXTENSIONS
 
 
+_CHROMA_UV_SCALE = 0.62
+_CHROMA_DOMINANCE_MIN = 25
+
+
+def parse_chroma_key_color(color_val: Optional[str]) -> tuple[int, int, int, str]:
+    """Normalize a chroma-key hex color into ``(r, g, b, '0xRRGGBB')``.
+
+    Accepts ``#RRGGBB``, ``0xRRGGBB``, or bare ``RRGGBB`` (with optional whitespace).
+    Falls back to pure green ``(0, 255, 0, '0x00FF00')`` on ``None`` or malformed input.
+    """
+    raw = str(color_val or "").strip()
+    if raw.startswith("#"):
+        hex_val = raw[1:]
+    elif raw.lower().startswith("0x"):
+        hex_val = raw[2:]
+    else:
+        hex_val = raw
+    if len(hex_val) == 6:
+        try:
+            r_val = int(hex_val[0:2], 16)
+            g_val = int(hex_val[2:4], 16)
+            b_val = int(hex_val[4:6], 16)
+            return r_val, g_val, b_val, f"0x{hex_val.upper()}"
+        except ValueError:
+            pass
+    return 0, 255, 0, "0x00FF00"
+
+
+def classify_chroma_key_color(color_val: Optional[str]) -> tuple[str, Optional[str]]:
+    """Classify a key color into ``(filter_mode, spill_type)``.
+
+    - Saturated green (``G >= max(R, B) + 25``) -> ``('chromakey', 'green')``
+    - Saturated blue  (``B >= max(R, G) + 25``) -> ``('chromakey', 'blue')``
+    - Neutral / dark / other colors (e.g. ``#000000``, ``#FFFFFF``, red)
+      -> ``('colorkey', None)`` so black/white screens stay RGB-keyed and
+      never receive accidental green despill.
+    """
+    r_val, g_val, b_val, _ = parse_chroma_key_color(color_val)
+    if g_val >= max(r_val, b_val) + _CHROMA_DOMINANCE_MIN:
+        return "chromakey", "green"
+    if b_val >= max(r_val, g_val) + _CHROMA_DOMINANCE_MIN:
+        return "chromakey", "blue"
+    return "colorkey", None
+
+
+def map_chromakey_uv_params(similarity: float, blend: float) -> tuple[float, float]:
+    """Map UI similarity/blend (0..1 RGB scale) to calibrated FFmpeg YUV chromakey params."""
+    uv_sim = max(0.01, min(1.0, float(similarity) * _CHROMA_UV_SCALE))
+    uv_blend = max(0.0, min(1.0, float(blend) * _CHROMA_UV_SCALE))
+    return uv_sim, uv_blend
+
+
 def _build_layer_filter_spec(
     layer,
     resolved_path: str,
@@ -1949,24 +2001,27 @@ def _build_layer_filter_spec(
             layer_fps_filter = f"fps={fps_str},"
 
     chroma_filter = ""
+    chroma_key_only = ""
+    despill_filter = ""
+    chroma_mode = ""
     if getattr(layer, "chroma_key_enabled", False):
-        sim = getattr(layer, "chroma_key_similarity", 0.38)
-        blend = getattr(layer, "chroma_key_blend", 0.08)
+        sim = max(0.01, min(1.0, float(getattr(layer, "chroma_key_similarity", 0.38))))
+        blend = max(0.0, min(1.0, float(getattr(layer, "chroma_key_blend", 0.08))))
         color_val = getattr(layer, "chroma_key_color", "#00FF00")
-        color_hex = color_val.replace("#", "0x")
-        chroma_filter = f"colorkey={color_hex}:{sim:.2f}:{blend:.2f},"
+        _r, _g, _b, color_hex = parse_chroma_key_color(color_val)
+        chroma_mode, spill_type = classify_chroma_key_color(color_val)
+        if chroma_mode == "chromakey":
+            uv_sim, uv_blend = map_chromakey_uv_params(sim, blend)
+            chroma_key_only = f"chromakey={color_hex}:{uv_sim:.2f}:{uv_blend:.2f},"
+        else:
+            chroma_key_only = f"colorkey={color_hex}:{sim:.2f}:{blend:.2f},"
 
-        spill = getattr(layer, "chroma_key_spill", 0.0)
-        if spill > 0.001:
-            hex_val = color_val.lstrip("#")
-            if len(hex_val) == 6:
-                r_val = int(hex_val[0:2], 16)
-                g_val = int(hex_val[2:4], 16)
-                b_val = int(hex_val[4:6], 16)
-            else:
-                r_val, g_val, b_val = 0, 255, 0
-            spill_type = "green" if g_val >= b_val and g_val >= r_val else ("blue" if b_val >= r_val else "green")
-            chroma_filter += f"despill=type={spill_type}:mix={spill:.2f},"
+        spill = max(0.0, min(1.0, float(getattr(layer, "chroma_key_spill", 0.0) or 0.0)))
+        if spill > 0.001 and spill_type == "green":
+            despill_filter = f"despill=type=green:mix=0.5:green=-{spill:.2f}:blue=0,"
+        elif spill > 0.001 and spill_type == "blue":
+            despill_filter = f"despill=type=blue:mix=0.5:green=0:blue=-{spill:.2f},"
+        chroma_filter = f"{chroma_key_only}{despill_filter}"
 
     luma_filter = ""
     if not chroma_filter and getattr(layer, "luma_key_enabled", False):
@@ -2022,10 +2077,14 @@ def _build_layer_filter_spec(
     )
     grade_filter = f"{_cg}," if _cg else ""
 
-    needs_rgba = bool(chroma_filter) or bool(grade_filter)
+    needs_rgba = (
+        bool(despill_filter)
+        or bool(grade_filter)
+        or (bool(chroma_filter) and chroma_mode == "colorkey")
+    )
     _mask_obj = getattr(layer, "mask", None)
     _has_mask = bool(_mask_obj and hasattr(_mask_obj, "is_active") and _mask_obj.is_active())
-    needs_alpha = needs_rgba or bool(luma_filter) or bool(blur_filter) or (layer.opacity < 0.999) or _has_mask
+    needs_alpha = needs_rgba or bool(chroma_filter) or bool(luma_filter) or bool(blur_filter) or (layer.opacity < 0.999) or _has_mask
     if needs_rgba:
         layer_fmt = "rgba"
     elif needs_alpha:
@@ -2041,15 +2100,35 @@ def _build_layer_filter_spec(
         opacity_filter = f"lut=a='val*{layer.opacity:.2f}',"
 
     cropped_src_w = max(0, lw_orig - actual_crop_l - actual_crop_r) if lw_orig > 0 else 0
-    if needs_alpha and cropped_src_w > 0 and pixel_w <= cropped_src_w:
-        fmt_scale_filter = f"scale={pixel_w}:-2:flags=fast_bilinear,format={layer_fmt},"
+    if chroma_filter:
+        # Quality-first order for Chroma Key:
+        # Key (+ despill) at full cropped resolution BEFORE scaling so downscaling
+        # never blends green/blue background pixels into foreground edges (eliminates
+        # green halo / fringe). Short loops are cached via FFV1 Alpha-Loop Pre-bake.
+        scale_after_key = f"scale={pixel_w}:-2:flags=bilinear,"
+        if chroma_mode == "chromakey":
+            post_key_fmt = f"format={layer_fmt}," if needs_rgba else ""
+            chain = (
+                f"{crop_filter}{pts_filter}{layer_fps_filter}"
+                f"{chroma_key_only}{post_key_fmt}{despill_filter}"
+                f"{scale_after_key}{blur_filter}{grade_filter}{opacity_filter}setsar=1"
+            )
+        else:
+            chain = (
+                f"{crop_filter}{pts_filter}{layer_fps_filter}"
+                f"format={layer_fmt},{chroma_filter}"
+                f"{scale_after_key}{blur_filter}{grade_filter}{opacity_filter}setsar=1"
+            )
     else:
-        fmt_scale_filter = f"format={layer_fmt},scale={pixel_w}:-2:flags=fast_bilinear,"
+        if needs_alpha and cropped_src_w > 0 and pixel_w <= cropped_src_w:
+            fmt_scale_filter = f"scale={pixel_w}:-2:flags=fast_bilinear,format={layer_fmt},"
+        else:
+            fmt_scale_filter = f"format={layer_fmt},scale={pixel_w}:-2:flags=fast_bilinear,"
 
-    chain = (
-        f"{crop_filter}{pts_filter}{layer_fps_filter}{fmt_scale_filter}"
-        f"{chroma_filter}{luma_filter}{blur_filter}{grade_filter}{opacity_filter}setsar=1"
-    )
+        chain = (
+            f"{crop_filter}{pts_filter}{layer_fps_filter}{fmt_scale_filter}"
+            f"{luma_filter}{blur_filter}{grade_filter}{opacity_filter}setsar=1"
+        )
 
     scale_x = target_w / ws_w_virt
     scale_y = target_h / ws_h_virt

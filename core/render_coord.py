@@ -435,8 +435,13 @@ def reset_cpu_affinity(process_handle=None) -> bool:
         return False
 
 
-def disable_power_throttling(process_handle=None) -> bool:
-    """Disable Windows 10/11 EcoQoS / Power Throttling on a process (best-effort)."""
+def _set_power_throttling_state(
+    process_handle=None,
+    *,
+    control_mask: int,
+    state_mask: int,
+) -> bool:
+    """Apply a Windows 10/11 ProcessPowerThrottling state on a process (best-effort)."""
     if sys.platform != "win32":
         return False
     try:
@@ -459,12 +464,11 @@ def disable_power_throttling(process_handle=None) -> bool:
 
         PROCESS_POWER_THROTTLING = 4
         PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
 
         state = _POWER_THROTTLING_STATE(
             Version=PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask=PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-            StateMask=0,
+            ControlMask=int(control_mask),
+            StateMask=int(state_mask),
         )
         set_proc_info.argtypes = [wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG]
         set_proc_info.restype = wintypes.BOOL
@@ -478,6 +482,16 @@ def disable_power_throttling(process_handle=None) -> bool:
         )
     except Exception:
         return False
+
+
+def disable_power_throttling(process_handle=None) -> bool:
+    """Disable Windows 10/11 EcoQoS / Power Throttling on a process (best-effort)."""
+    return _set_power_throttling_state(process_handle, control_mask=0x1, state_mask=0)
+
+
+def reset_power_throttling(process_handle=None) -> bool:
+    """Restore OS-default Windows 10/11 Power Throttling policy on a process (best-effort)."""
+    return _set_power_throttling_state(process_handle, control_mask=0, state_mask=0)
 
 
 class SystemAwakeGuard:
@@ -546,9 +560,14 @@ def apply_render_profile(process_handle, total_renders: int, *, ultra_turbo: boo
     if mode == "eco":
         apply_process_priority(process_handle, WIN_IDLE_PRIORITY_CLASS)
         apply_background_io_priority(process_handle, IO_PRIORITY_LOW)
+        reset_power_throttling(process_handle)
     else:
         apply_process_priority(process_handle, WIN_BELOW_NORMAL_PRIORITY_CLASS)
         apply_background_io_priority(process_handle, IO_PRIORITY_NORMAL)
+        # Keep render speed consistent when EncoMie is minimized to taskbar:
+        # CPU core cap (50-65%) + BELOW_NORMAL already keep the desktop responsive,
+        # so prevent Windows 11 from double-throttling ffmpeg via EcoQoS.
+        disable_power_throttling(process_handle)
     return mode
 
 

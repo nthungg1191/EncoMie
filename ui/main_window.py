@@ -2783,7 +2783,7 @@ class MainWindow(QMainWindow):
                     ctrl.spn_chroma_sim.setValue(s.get(f"logo_chroma_sim_{layer_num}", 0.38))
                     ctrl.spn_chroma_blend.setValue(s.get(f"logo_chroma_blend_{layer_num}", 0.08))
                     ctrl.set_chroma_color(s.get(f"logo_chroma_color_{layer_num}", "#00FF00"))
-                    ctrl.spn_chroma_spill.setValue(s.get(f"logo_chroma_spill_{layer_num}", 0.0))
+                    ctrl.spn_chroma_spill.setValue(s.get(f"logo_chroma_spill_{layer_num}", 0.50))
                     ctrl.chroma_params_frame.setVisible(ctrl.chk_chroma_enabled.isChecked())
 
                     ctrl.chk_luma_enabled.setChecked(s.get(f"logo_luma_enabled_{layer_num}", False))
@@ -2843,7 +2843,7 @@ class MainWindow(QMainWindow):
                     widget.spn_chroma_sim.setValue(s.get(f"vlayer_chroma_sim_{layer_num}", 0.38))
                     widget.spn_chroma_blend.setValue(s.get(f"vlayer_chroma_blend_{layer_num}", 0.08))
                     widget.set_chroma_color(s.get(f"vlayer_chroma_color_{layer_num}", "#00FF00"))
-                    widget.spn_chroma_spill.setValue(s.get(f"vlayer_chroma_spill_{layer_num}", 0.0))
+                    widget.spn_chroma_spill.setValue(s.get(f"vlayer_chroma_spill_{layer_num}", 0.50))
                     widget.chroma_params_frame.setVisible(widget.chk_chroma_enabled.isChecked())
 
                     widget.chk_luma_enabled.setChecked(s.get(f"vlayer_luma_enabled_{layer_num}", False))
