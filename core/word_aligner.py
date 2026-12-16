@@ -440,9 +440,30 @@ def _align_single_entry_spans(
     n_tot = len(db)
     f0 = max(0, min(n_tot - 1, s_ms // frame_ms))
     f1 = max(f0 + 1, min(n_tot, (e_ms + frame_ms - 1) // frame_ms))
-    islands = _find_speech_islands(db[f0:f1], thresh_db, min_peak_db)
+    seg_db = db[f0:f1]
+
+    # Entry-local adaptive VAD threshold: rejects continuous ambient music / rain /
+    # thunder tails inside stretched auto-SRT cues while preserving quiet syllables.
+    seg_peak = _percentile(seg_db, 97)
+    local_thresh = max(thresh_db, seg_peak - 11.5)
+    local_min_peak = max(min_peak_db, seg_peak - 8.5)
+    islands = _find_speech_islands(seg_db, local_thresh, local_min_peak)
+    if not islands:
+        islands = _find_speech_islands(seg_db, thresh_db, min_peak_db)
     if not islands:
         return _split_syllable_fallback(words, s_ms, e_ms)
+
+    # Drop trailing islands separated by a long non-speech gap (>1.6s) that are
+    # noticeably weaker than the entry's main speech peak (e.g. transition music/thunder).
+    if len(islands) > 1:
+        kept = [islands[0]]
+        for isl in islands[1:]:
+            gap_ms = (isl[0] - kept[-1][1]) * frame_ms
+            isl_pk = max(seg_db[isl[0] : isl[1]])
+            if gap_ms > 1600 and isl_pk < seg_peak - 4.0:
+                continue
+            kept.append(isl)
+        islands = kept
 
     while len(islands) > len(words):
         best_g = min(range(len(islands) - 1), key=lambda idx: islands[idx + 1][0] - islands[idx][1])

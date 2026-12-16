@@ -976,6 +976,35 @@ def convert_srt_to_ass(
     }
     h_a, v_a = align_map.get(style.alignment, (0.5, 1.0))
 
+    y_baseline_corr = 0
+
+    def _line_anchor_pos(
+        bx_i: int,
+        by_i: int,
+        txt_w_i: int,
+        line_h_i: int,
+        spacing_i: int,
+        li: int,
+    ) -> tuple[int, int, int]:
+        """Return (ass_an, lx, ly) using Middle-aligned ASS anchors (4/5/6).
+
+        Avoids top-left Alignment=7 downward shift on high-winAscent fonts (Anton,
+        Oswald) and horizontal kerning asymmetry between Qt QFontMetrics and libass.
+        Also compensates `y_baseline_corr` so libass's OS/2 `(winAscent - winDescent)/2`
+        baseline matches Qt's `(fm.ascent() - fm.descent())/2` baseline 1:1.
+        """
+        if h_a == 0.0:
+            an = 4
+            lx_i = bx_i + bg_pad_x
+        elif h_a == 0.5:
+            an = 5
+            lx_i = bx_i + bg_pad_x + int(round(txt_w_i / 2.0))
+        else:
+            an = 6
+            lx_i = bx_i + bg_pad_x + txt_w_i
+        ly_i = by_i + bg_pad_y + li * (line_h_i + spacing_i) + int(round(line_h_i / 2.0)) - y_baseline_corr
+        return an, lx_i, ly_i
+
     active_intervals = []
 
     use_qt_metrics = False
@@ -997,6 +1026,23 @@ def convert_srt_to_ass(
                 font.setBold(is_bold)
                 font.setItalic(is_italic)
                 fm = QFontMetrics(font)
+                # Compensate vertical baseline shift between libass \an5
+                # (centered on OS/2 winAscent+winDescent) and Qt drawText
+                # (baseline at line_top + fm.ascent()). Skip when fm.descent()<=0
+                # (e.g. Qt offscreen plugin without system font database).
+                try:
+                    qt_asc = fm.ascent()
+                    qt_desc = fm.descent()
+                    if qt_desc > 0:
+                        _scale_r, mid_r = get_ass_font_metrics(
+                            style.font_name, bold=is_bold, italic=is_italic
+                        )
+                        if mid_r is not None:
+                            lib_mid_to_base = float(px_size) * mid_r
+                            qt_mid_to_base = (qt_asc - qt_desc) / 2.0
+                            y_baseline_corr = int(round(lib_mid_to_base - qt_mid_to_base))
+                except Exception:
+                    y_baseline_corr = 0
             else:
                 fm = _FallbackFontMetrics(px_size, bold=is_bold)
 
@@ -1065,15 +1111,8 @@ def convert_srt_to_ass(
                                 continue
                             ws_ass = _ms_to_ass(w_span.start_ms)
                             we_ass = _ms_to_ass(we_ms)
-                            for li, (w_ln, p_ln) in enumerate(zip(w_lines, plain_lines)):
-                                line_w = fm.horizontalAdvance(p_ln)
-                                if h_a == 0.0:
-                                    lx = bx + bg_pad_x
-                                elif h_a == 0.5:
-                                    lx = bx + bg_pad_x + int((txt_w - line_w) / 2)
-                                else:
-                                    lx = bx + bg_pad_x + (txt_w - line_w)
-                                ly = by + bg_pad_y + li * (line_h + spacing)
+                            for li, (w_ln, _p_ln) in enumerate(zip(w_lines, plain_lines)):
+                                an, lx, ly = _line_anchor_pos(bx, by, txt_w, line_h, spacing, li)
 
                                 fmt_line = _format_ass_word_line(
                                     w_ln,
@@ -1086,7 +1125,7 @@ def convert_srt_to_ass(
                                     fixed_pos=fixed_pos,
                                 )
                                 lines_out.append(
-                                    f"Dialogue: 3,{ws_ass},{we_ass},Default,,0,0,0,,{{\\pos({lx},{ly})}}{fmt_line}"
+                                    f"Dialogue: 3,{ws_ass},{we_ass},Default,,0,0,0,,{{\\an{an}\\pos({lx},{ly})}}{fmt_line}"
                                 )
                     else:
                         for j, w_span in enumerate(grp.words):
@@ -1102,15 +1141,8 @@ def convert_srt_to_ass(
                             )
                             ws_ass = _ms_to_ass(w_span.start_ms)
                             we_ass = _ms_to_ass(we_ms)
-                            for li, (w_ln, p_ln) in enumerate(zip(w_lines, plain_lines)):
-                                line_w = fm.horizontalAdvance(p_ln)
-                                if h_a == 0.0:
-                                    lx = bx + bg_pad_x
-                                elif h_a == 0.5:
-                                    lx = bx + bg_pad_x + int((txt_w - line_w) / 2)
-                                else:
-                                    lx = bx + bg_pad_x + (txt_w - line_w)
-                                ly = by + bg_pad_y + li * (line_h + spacing)
+                            for li, (w_ln, _p_ln) in enumerate(zip(w_lines, plain_lines)):
+                                an, lx, ly = _line_anchor_pos(bx, by, txt_w, line_h, spacing, li)
                                 fmt_line = _format_ass_word_line(
                                     w_ln,
                                     j,
@@ -1122,7 +1154,7 @@ def convert_srt_to_ass(
                                     fixed_pos=False,
                                 )
                                 lines_out.append(
-                                    f"Dialogue: 3,{ws_ass},{we_ass},Default,,0,0,0,,{{\\pos({lx},{ly})}}{fmt_line}"
+                                    f"Dialogue: 3,{ws_ass},{we_ass},Default,,0,0,0,,{{\\an{an}\\pos({lx},{ly})}}{fmt_line}"
                                 )
                 entries = []
 
@@ -1229,18 +1261,10 @@ def convert_srt_to_ass(
 
                 # 3. Text Lines
                 for i, line in enumerate(wrapped_lines):
-                    line_w = fm.horizontalAdvance(line)
-                    if h_a == 0.0:
-                        lx = bx + bg_pad_x
-                    elif h_a == 0.5:
-                        lx = bx + bg_pad_x + int((txt_w - line_w) / 2)
-                    else:
-                        lx = bx + bg_pad_x + (txt_w - line_w)
-
-                    ly = by + bg_pad_y + i * (line_h + spacing)
+                    an, lx, ly = _line_anchor_pos(bx, by, txt_w, line_h, spacing, i)
                     esc_line = _ass_escape_text(line)
                     lines_out.append(
-                        f"Dialogue: 2,{start_ass},{end_ass},Default,,0,0,0,,{{\\pos({lx},{ly})}}{esc_line}"
+                        f"Dialogue: 2,{start_ass},{end_ass},Default,,0,0,0,,{{\\an{an}\\pos({lx},{ly})}}{esc_line}"
                     )
         finally:
             fm = None
@@ -1262,10 +1286,10 @@ def convert_srt_to_ass(
 SUB_REF_W, SUB_REF_H = 1280, 720
 
 _ASS_FONT_RATIO_LOCK = threading.Lock()
-_ASS_FONT_RATIO_CACHE: dict[tuple[str, bool, bool], float] = {}
+_ASS_FONT_RATIO_CACHE: dict[tuple[str, bool, bool], tuple[float, Optional[float]]] = {}
 _WIN_FONT_REGISTRY_INDEX: Optional[dict[str, str]] = None
 _CUSTOM_FONT_SIGNATURE: Optional[tuple] = None
-_CUSTOM_FONT_RATIO_INDEX: dict[str, float] = {}
+_CUSTOM_FONT_RATIO_INDEX: dict[str, tuple[float, Optional[float]]] = {}
 
 
 def compute_subtitle_ref_res(video_w: int, video_h: int) -> tuple[int, int]:
@@ -1286,17 +1310,25 @@ def _norm_font_key(name: str) -> str:
     return " ".join((name or "").strip().lower().split())
 
 
-def _parse_sfnt_face(data: bytes, offset: int) -> tuple[Optional[float], set[str], set[str]]:
-    """Parse one SFNT (TTF/OTF) face at `offset` and return (win_cell_ratio, full_names, family_names)."""
+def _parse_sfnt_face(
+    data: bytes, offset: int
+) -> tuple[Optional[float], Optional[float], set[str], set[str]]:
+    """Parse one SFNT (TTF/OTF) face at `offset` and return
+    (win_cell_ratio, mid_offset_ratio, full_names, family_names).
+
+    `win_cell_ratio` = `(usWinAscent + usWinDescent) / unitsPerEm`.
+    `mid_offset_ratio` = `(usWinAscent - usWinDescent) / (2 * unitsPerEm)` —
+    the distance from libass's \\an5 vertical anchor to the text baseline in EM units.
+    """
     n_bytes = len(data)
     if offset < 0 or offset + 12 > n_bytes:
-        return None, set(), set()
+        return None, None, set(), set()
     sfnt_ver = data[offset : offset + 4]
     if sfnt_ver not in (b"\x00\x01\x00\x00", b"OTTO", b"true", b"typ1"):
-        return None, set(), set()
+        return None, None, set(), set()
     num_tables = struct.unpack_from(">H", data, offset + 4)[0]
     if num_tables <= 0 or num_tables > 256 or offset + 12 + num_tables * 16 > n_bytes:
-        return None, set(), set()
+        return None, None, set(), set()
 
     tables: dict[bytes, tuple[int, int]] = {}
     for i in range(num_tables):
@@ -1313,22 +1345,29 @@ def _parse_sfnt_face(data: bytes, offset: int) -> tuple[Optional[float], set[str
             upem = struct.unpack_from(">H", data, h_off + 18)[0]
 
     cell_h = 0
+    asc_minus_desc: Optional[int] = None
     if b"OS/2" in tables:
         o_off, o_len = tables[b"OS/2"]
         if o_len >= 78:
             win_asc, win_desc = struct.unpack_from(">HH", data, o_off + 74)
             if win_asc + win_desc > 0:
                 cell_h = win_asc + win_desc
+                asc_minus_desc = int(win_asc) - int(win_desc)
     if cell_h <= 0 and b"hhea" in tables:
         hh_off, hh_len = tables[b"hhea"]
         if hh_len >= 10:
             h_asc, h_desc = struct.unpack_from(">hh", data, hh_off + 4)
             if h_asc - h_desc > 0:
                 cell_h = h_asc - h_desc
+                # h_desc is negative in hhea, so ascent - |descent| = h_asc + h_desc
+                asc_minus_desc = int(h_asc) + int(h_desc)
 
     ratio: Optional[float] = None
+    mid_offset_ratio: Optional[float] = None
     if upem > 0 and cell_h > 0:
         ratio = max(1.0, min(2.2, cell_h / float(upem)))
+        if asc_minus_desc is not None:
+            mid_offset_ratio = max(-0.5, min(1.0, asc_minus_desc / (2.0 * float(upem))))
 
     full_names: set[str] = set()
     family_names: set[str] = set()
@@ -1366,11 +1405,13 @@ def _parse_sfnt_face(data: bytes, offset: int) -> tuple[Optional[float], set[str
                         full_names.add(norm)
                     else:
                         family_names.add(norm)
-    return ratio, full_names, family_names
+    return ratio, mid_offset_ratio, full_names, family_names
 
 
-def _read_font_file_faces(path: str) -> list[tuple[Optional[float], set[str], set[str]]]:
-    """Read (win_cell_ratio, full_names, family_names) for all faces in a .ttf/.otf/.ttc file."""
+def _read_font_file_faces(
+    path: str,
+) -> list[tuple[Optional[float], Optional[float], set[str], set[str]]]:
+    """Read (win_cell_ratio, mid_offset_ratio, full_names, family_names) for all faces in a .ttf/.otf/.ttc file."""
     try:
         with open(path, "rb") as f:
             data = f.read()
@@ -1391,8 +1432,8 @@ def _read_font_file_faces(path: str) -> list[tuple[Optional[float], set[str], se
     return [_parse_sfnt_face(data, 0)]
 
 
-def _get_custom_font_ratio_index() -> dict[str, float]:
-    """Build/refresh {normalized_name: ratio} from bundled & user-imported fonts.
+def _get_custom_font_ratio_index() -> dict[str, tuple[float, Optional[float]]]:
+    """Build/refresh {normalized_name: (ratio, mid_offset_ratio)} from bundled & user-imported fonts.
     Must be called while holding `_ASS_FONT_RATIO_LOCK`.
     """
     global _CUSTOM_FONT_SIGNATURE, _CUSTOM_FONT_RATIO_INDEX
@@ -1417,16 +1458,17 @@ def _get_custom_font_ratio_index() -> dict[str, float]:
 
     # Populate full names (name_id=4) first so multi-weight files (e.g. Foo-Bold.ttf
     # vs Foo-Regular.ttf) don't let Bold steal the bare family key before Regular.
-    full_idx: dict[str, float] = {}
-    family_idx: dict[str, float] = {}
+    full_idx: dict[str, tuple[float, Optional[float]]] = {}
+    family_idx: dict[str, tuple[float, Optional[float]]] = {}
     for p in valid_files:
-        for ratio, full_names, family_names in _read_font_file_faces(str(p)):
+        for ratio, mid_r, full_names, family_names in _read_font_file_faces(str(p)):
             if ratio is None:
                 continue
+            val = (ratio, mid_r)
             for nm in full_names:
-                full_idx.setdefault(nm, ratio)
+                full_idx.setdefault(nm, val)
             for nm in family_names:
-                family_idx.setdefault(nm, ratio)
+                family_idx.setdefault(nm, val)
 
     idx = dict(family_idx)
     idx.update(full_idx)
@@ -1497,16 +1539,17 @@ def _get_windows_font_registry_index() -> dict[str, str]:
     return idx
 
 
-def get_ass_font_scale_ratio(font_name: str, bold: bool = False, italic: bool = False) -> float:
-    """Return `(OS/2 usWinAscent + usWinDescent) / unitsPerEm` for `font_name`.
+def get_ass_font_metrics(
+    font_name: str, bold: bool = False, italic: bool = False
+) -> tuple[float, Optional[float]]:
+    """Return `(win_cell_ratio, mid_offset_ratio)` for `font_name`.
 
-    Qt's `QFont.setPixelSize(S)` sets EM height = S, whereas ASS/libass sets
-    Win32 cell height (`usWinAscent + usWinDescent`) = Fontsize. Multiplying
-    `style.font_size` by this ratio makes libass match Qt Preview 1:1.
+    - `win_cell_ratio`: `(usWinAscent + usWinDescent) / unitsPerEm`
+    - `mid_offset_ratio`: `(usWinAscent - usWinDescent) / (2 * unitsPerEm)` (or None on fallback)
     """
     norm = _norm_font_key(font_name)
     if not norm:
-        return 1.15
+        return 1.15, None
 
     cache_key = (norm, bool(bold), bool(italic))
     with _ASS_FONT_RATIO_LOCK:
@@ -1536,9 +1579,9 @@ def get_ass_font_scale_ratio(font_name: str, bold: bool = False, italic: bool = 
         # 1. Bundled Reddit fonts & user-imported fonts
         for cand in candidates:
             if cand in custom_idx:
-                ratio = custom_idx[cand]
-                _ASS_FONT_RATIO_CACHE[cache_key] = ratio
-                return ratio
+                metrics = custom_idx[cand]
+                _ASS_FONT_RATIO_CACHE[cache_key] = metrics
+                return metrics
 
         # 2. Windows system fonts
         reg_idx = _get_windows_font_registry_index()
@@ -1549,29 +1592,39 @@ def get_ass_font_scale_ratio(font_name: str, bold: bool = False, italic: bool = 
                 break
         if matched_path:
             faces = _read_font_file_faces(matched_path)
-            chosen: Optional[float] = None
+            chosen: Optional[tuple[float, Optional[float]]] = None
             # Outer loop over priority-ordered `candidates` so `.ttc` collections
             # pick the exact Bold/Italic face before falling back to Regular.
             for cand in candidates:
-                for r, full_names, family_names in faces:
+                for r, mid_r, full_names, family_names in faces:
                     if r is not None and (cand in full_names or cand in family_names):
-                        chosen = r
+                        chosen = (r, mid_r)
                         break
                 if chosen is not None:
                     break
             if chosen is None:
-                for r, _fn, _fam in faces:
+                for r, mid_r, _fn, _fam in faces:
                     if r is not None:
-                        chosen = r
+                        chosen = (r, mid_r)
                         break
             if chosen is not None:
                 _ASS_FONT_RATIO_CACHE[cache_key] = chosen
                 return chosen
 
         # Fallback average for sans-serif fonts if font file cannot be located
-        fallback = 1.15
+        fallback = (1.15, None)
         _ASS_FONT_RATIO_CACHE[cache_key] = fallback
         return fallback
+
+
+def get_ass_font_scale_ratio(font_name: str, bold: bool = False, italic: bool = False) -> float:
+    """Return `(OS/2 usWinAscent + usWinDescent) / unitsPerEm` for `font_name`.
+
+    Qt's `QFont.setPixelSize(S)` sets EM height = S, whereas ASS/libass sets
+    Win32 cell height (`usWinAscent + usWinDescent`) = Fontsize. Multiplying
+    `style.font_size` by this ratio makes libass match Qt Preview 1:1.
+    """
+    return get_ass_font_metrics(font_name, bold=bold, italic=italic)[0]
 
 
 def _format_ass_font_size(
@@ -2143,15 +2196,15 @@ def _build_layer_filter_spec(
     crop_t_pixel = int(crop_t * scale_y)
 
     if layer.position == 4:
-        overlay_pos = f"x=trunc((W-{layer_w_pixel})/2)+trunc(({ml}-{mr})/2)+{crop_l_pixel}:y=trunc((H-{layer_h_pixel})/2)+trunc(({mt}-{mb})/2)+{crop_t_pixel}"
+        overlay_pos = f"x=trunc((W-{layer_w_pixel})/2)+trunc(({ml}-({mr}))/2)+{crop_l_pixel}:y=trunc((H-{layer_h_pixel})/2)+trunc(({mt}-({mb}))/2)+{crop_t_pixel}"
     elif layer.position == 0:
-        overlay_pos = f"x=W-{layer_w_pixel}-{mr}+{crop_l_pixel}:y=H-{layer_h_pixel}-{mb}+{crop_t_pixel}"
+        overlay_pos = f"x=W-{layer_w_pixel}-({mr})+{crop_l_pixel}:y=H-{layer_h_pixel}-({mb})+{crop_t_pixel}"
     elif layer.position == 1:
-        overlay_pos = f"x={ml}+{crop_l_pixel}:y=H-{layer_h_pixel}-{mb}+{crop_t_pixel}"
+        overlay_pos = f"x=({ml})+{crop_l_pixel}:y=H-{layer_h_pixel}-({mb})+{crop_t_pixel}"
     elif layer.position == 2:
-        overlay_pos = f"x=W-{layer_w_pixel}-{mr}+{crop_l_pixel}:y={mt}+{crop_t_pixel}"
+        overlay_pos = f"x=W-{layer_w_pixel}-({mr})+{crop_l_pixel}:y=({mt})+{crop_t_pixel}"
     else:
-        overlay_pos = f"x={ml}+{crop_l_pixel}:y={mt}+{crop_t_pixel}"
+        overlay_pos = f"x=({ml})+{crop_l_pixel}:y=({mt})+{crop_t_pixel}"
 
     return chain, overlay_pos, needs_alpha
 
