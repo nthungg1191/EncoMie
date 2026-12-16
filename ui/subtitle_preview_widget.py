@@ -1243,24 +1243,24 @@ class LiveFramePreview(SubtitlePreviewWidget):
         if self._active_drag == 'move':
             cfg = self._logo_layers[self._selected_index - 1]
             if cfg.position == 0:  # BR
-                cfg.margin_r = max(0, self._start_margin_r - ws_dx)
-                cfg.margin_b = max(0, self._start_margin_b - ws_dy)
+                cfg.margin_r = max(-4000, min(4000, self._start_margin_r - ws_dx))
+                cfg.margin_b = max(-4000, min(4000, self._start_margin_b - ws_dy))
             elif cfg.position == 1:  # BL
-                cfg.margin_l = max(0, self._start_margin_l + ws_dx)
-                cfg.margin_b = max(0, self._start_margin_b - ws_dy)
+                cfg.margin_l = max(-4000, min(4000, self._start_margin_l + ws_dx))
+                cfg.margin_b = max(-4000, min(4000, self._start_margin_b - ws_dy))
             elif cfg.position == 2:  # TR
-                cfg.margin_r = max(0, self._start_margin_r - ws_dx)
-                cfg.margin_t = max(0, self._start_margin_t + ws_dy)
+                cfg.margin_r = max(-4000, min(4000, self._start_margin_r - ws_dx))
+                cfg.margin_t = max(-4000, min(4000, self._start_margin_t + ws_dy))
             elif cfg.position == 3:  # TL
-                cfg.margin_l = max(0, self._start_margin_l + ws_dx)
-                cfg.margin_t = max(0, self._start_margin_t + ws_dy)
+                cfg.margin_l = max(-4000, min(4000, self._start_margin_l + ws_dx))
+                cfg.margin_t = max(-4000, min(4000, self._start_margin_t + ws_dy))
             else:  # Center (4) — 1:1 cursor tracking since _get_layer_rect uses (ml - mr) // 2
                 net_x = (self._start_margin_l - self._start_margin_r) + 2 * ws_dx
                 net_y = (self._start_margin_t - self._start_margin_b) + 2 * ws_dy
-                cfg.margin_l = max(0, net_x)
-                cfg.margin_r = max(0, -net_x)
-                cfg.margin_t = max(0, net_y)
-                cfg.margin_b = max(0, -net_y)
+                cfg.margin_l = max(0, min(4000, net_x))
+                cfg.margin_r = max(0, min(4000, -net_x))
+                cfg.margin_t = max(0, min(4000, net_y))
+                cfg.margin_b = max(0, min(4000, -net_y))
 
             self.layerMoved.emit(self._selected_index, cfg.margin_t, cfg.margin_b, cfg.margin_l, cfg.margin_r)
             self.update()
