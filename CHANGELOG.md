@@ -1,5 +1,28 @@
 # 📜 Nhật Ký Cập Nhật Phiên Bản (EncoMie Release Notes)
 
+## 🚀 Phiên bản 1.9.3 (Version 1.9.3 - Đồng Bộ 1:1 Phụ Đề Hộp Bo Góc, Mở Giới Hạn Kéo Layer & 7 Preset Phụ Đề Mẫu Mới)
+*Ngày cập nhật: 16/12/2026*
+
+---
+
+### 🎯 1. Đồng bộ 1:1 vị trí chữ phụ đề hộp bo góc giữa Preview và Export (Edit Sub)
+- **Căn tâm dòng (`\an4`/`\an5`/`\an6`) + tự động bù đường baseline `OS/2` theo từng file font:** Xử lý triệt để tình trạng chữ phụ đề bị tụt xuống dưới (lệch đệm dọc) và lệch về bên trái khi xuất video ở chế độ hộp nền bo góc trên các font có `winAscent` cao (đặc biệt là `Anton` / `Font Reddit 1`, `Bangers`, `Oswald`...).
+- **Khớp `≤ 1 px` trên mọi font chữ:** Tự động đọc thông số `OS/2` (`usWinAscent`, `usWinDescent`, `unitsPerEm`) của từng file `.ttf`/`.otf`/`.ttc`, áp dụng đồng nhất cho toàn bộ 6 font Reddit tích hợp, mọi font hệ thống Windows, font tự import và cả 2 chế độ phụ đề thường lẫn Word-by-Word.
+
+### 🖼️ 2. Mở giới hạn kéo khuất mọi Layer ra ngoài khung hình 16:9
+- **Bỏ chặn mép cho 4 vị trí neo góc (`Trên-Trái`, `Trên-Phải`, `Dưới-Trái`, `Dưới-Phải`):** Mở rộng dải lề (`margin_t/b/l/r`) từ `0..4000` sang **`-4000..4000`** đồng bộ với vị trí `Chính giữa` trên cả giao diện **Edit Sub**, **Scale Video**, ô nhập thông số và biểu thức `overlay` của FFmpeg.
+- **Tương thích ngược 100%:** Giữ nguyên hoàn toàn hành vi với các dự án `.emie` cũ có giá trị lề `≥ 0`.
+
+### 🎨 3. Bổ sung 7 Preset phụ đề mẫu cho Edit Sub (tận dụng bộ font Reddit tích hợp)
+- **6 Preset tiêu chuẩn (dùng được cho cả Free & Pro):** `Reddit Story — Box Bo Goc (Anton)`, `YouTube Documentary — Vang Dien Anh` (`Montserrat Black`), `Netflix Clean — Trang Bong Do` (`Poppins Black`), `Kinh Di / Bi An — Box Xam Khoi` (`Oswald`), `Shorts / Reels — Chu Lon Giua` (`Bebas Neue`) và `Comic / Meme — Bangers Vang` (`Bangers`).
+- **1 Preset Word-by-Word mới (Pro):** `Highlight Box Cyan (Pro)` kết hợp hộp nền bo góc `Anton` căn tâm 1:1 với highlight màu xanh Cyan nổi bật.
+- **Tự động cập nhật cho người dùng nâng cấp:** Tự động nạp thêm các preset mẫu mới vào danh sách khi lên `v1.9.3` mà không ghi đè preset tự tạo và không tự thêm lại preset người dùng đã xóa.
+
+### 🎙️ 4. Cải thiện độ chính xác đồng bộ sóng âm (Word-by-Word) khi có nhạc nền / tiếng mưa
+- **Ngưỡng cắt sóng âm cục bộ theo từng câu (`local_peak_db`):** Tự động tách giọng đọc khỏi nhạc nền kinh dị, tiếng mưa, tiếng sấm ở cuối câu khi file `.srt` kéo dài thời gian sang câu sau — loại bỏ lỗi lệch 4–6 giây ở các đoạn chuyển truyện và giảm mạnh độ trễ ở đoạn giọng đọc nhanh (0 MB cài thêm, giữ nguyên tốc độ xử lý).
+
+---
+
 ## 🚀 Phiên bản 1.9.2 (Version 1.9.2 - Nâng Cấp Xóa Nền Xanh Chuẩn Sạch & Giữ Nguyên Tốc Độ Render Khi Ẩn App)
 *Ngày cập nhật: 14/12/2026*
 
