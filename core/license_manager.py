@@ -476,7 +476,14 @@ class LicenseManager:
             )
             if resp.status_code >= 500:
                 logger.warning("[LicenseManager] Activation HTTP %s", resp.status_code)
-                return LicenseInfo(status=LicenseStatus.SERVER_ERROR)
+                raw_5xx = {}
+                try:
+                    parsed_5xx = resp.json()
+                    if isinstance(parsed_5xx, dict):
+                        raw_5xx = parsed_5xx
+                except ValueError:
+                    pass
+                return LicenseInfo(status=LicenseStatus.SERVER_ERROR, raw_data=raw_5xx)
             data = resp.json()
         except (requests.RequestException, ValueError) as e:
             logger.warning("[LicenseManager] Activation network/parse error: %s", e)
@@ -518,6 +525,51 @@ class LicenseManager:
         if err_code == "LICENSE_EXPIRED":
             return LicenseInfo(status=LicenseStatus.EXPIRED, raw_data=data)
         return LicenseInfo(status=LicenseStatus.INVALID, raw_data=data)
+
+    def fetch_system_status_etag(
+        self, etag: str = "", timeout: float = 4.0
+    ) -> tuple[bool, Optional[dict], str]:
+        """Conditional GET /api/system/status using ETag / If-None-Match (0 D1 reads).
+
+        Returns `(changed, maintenance_dict_or_None, new_etag)`:
+        - `(False, None, etag)` on HTTP 304 Not Modified or network error.
+        - `(True, maint_dict, new_etag)` when enabled (`mode in notice|soft|hard`).
+        - `(True, None, new_etag)` when server returned `mode == 'off'`.
+        """
+        headers = {"If-None-Match": etag} if etag else {}
+        try:
+            resp = requests.get(
+                f"{self.API_BASE_URL}/api/system/status",
+                headers=headers,
+                timeout=(2.5, timeout),
+                allow_redirects=False,
+            )
+            if resp.status_code == 304:
+                return False, None, etag
+            if resp.status_code != 200:
+                return False, None, etag
+            new_etag = str(resp.headers.get("ETag") or "").strip() if hasattr(resp, "headers") else ""
+            data = resp.json()
+            if not isinstance(data, dict) or not data.get("success"):
+                return False, None, etag
+            payload = data.get("data")
+            if not isinstance(payload, dict):
+                return False, None, etag
+            maint = payload.get("maintenance")
+            if isinstance(maint, dict) and maint.get("enabled") and maint.get("mode") in ("notice", "soft", "hard"):
+                return True, maint, new_etag
+            return True, None, new_etag
+        except Exception:
+            return False, None, etag
+
+    def fetch_system_status(self, timeout: float = 4.0) -> Optional[dict]:
+        """Fetch public Edge maintenance status (GET /api/system/status, 0 D1 reads).
+
+        Returns the `maintenance` dict when enabled (`mode != 'off'`), else None.
+        Never raises; fails silently when offline.
+        """
+        changed, maint, _ = self.fetch_system_status_etag(etag="", timeout=timeout)
+        return maint if changed else None
 
     def check_license(self, force_refresh: bool = False) -> LicenseInfo:
         sec = self._run_security_audit()

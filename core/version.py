@@ -1,4 +1,4 @@
 """Single source of truth for EncoMie application identity and version."""
 
 APP_NAME = "EncoMie"
-APP_VERSION = "1.9.3"
+APP_VERSION = "1.9.5"

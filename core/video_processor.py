@@ -626,7 +626,9 @@ def select_bg_segment(
         if vid_duration < needed_original + 1:
             continue
 
-        max_start = vid_duration - needed_original
+        # Reserve up to a 3s tail buffer so chunked parallel's +1.5s read margin never hits EOF early.
+        tail_margin = min(3.0, max(0.0, vid_duration - needed_original))
+        max_start = max(0.0, vid_duration - needed_original - tail_margin)
         start = random.uniform(0, max_start)
         return video_path, start, needed_original, slow_pct
 
@@ -2514,6 +2516,8 @@ def _try_build_vulkan_bg_pipeline(
 
     if abs(speed_factor - 1.0) >= 0.001 and pts_expr:
         vf_parts.append(f"setpts={pts_expr}")
+    else:
+        vf_parts.append("setpts=PTS-STARTPTS")
     if target_fps_num > 0 and fps_str and bg_eff_fps > target_fps_num * 1.05:
         vf_parts.append(f"fps={fps_str}")
     if curve_frag:
@@ -2628,7 +2632,7 @@ def build_ffmpeg_cmd(
     chunk_frame_count: int = 0,
 ) -> list[str]:
     speed_factor = slow_pct / 100.0
-    pts_expr = f"PTS/{speed_factor:.4f}"
+    pts_expr = f"(PTS-STARTPTS)/{speed_factor:.4f}"
     w, h = config.resolution.split("x")
 
     sub_filter = _build_subtitle_filter(srt_path, config.subtitle_style, int(w), int(h))
@@ -2838,6 +2842,7 @@ def build_ffmpeg_cmd(
     elif hw_decode:
         cmd.extend(["-hwaccel", "cuda"])
     cmd.extend([
+        "-fflags", "+genpts",
         "-threads", str(video_decoder_threads),
         "-ss", f"{bg_start:.3f}",
         "-t", f"{bg_segment_duration:.3f}",
@@ -2900,6 +2905,8 @@ def build_ffmpeg_cmd(
         vf_parts = []
         if abs(speed_factor - 1.0) >= 0.001:
             vf_parts.append(f"setpts={pts_expr}")
+        else:
+            vf_parts.append("setpts=PTS-STARTPTS")
 
         if target_fps_num > 0 and fps_str and bg_eff_fps > target_fps_num * 1.05:
             vf_parts.append(f"fps={fps_str}")
@@ -3024,6 +3031,8 @@ def build_ffmpeg_cmd(
     ]
     if not video_only:
         cmd += ["-shortest"]
+        if expected_out_duration > 0.1:
+            cmd += ["-t", f"{expected_out_duration + 0.5:.3f}"]
     if faststart and not video_only:
         cmd += ["-movflags", "+faststart"]
     cmd.append(output_path)
@@ -3473,59 +3482,74 @@ def render_pair(
                         _dbg("FFmpeg command: " + " ".join(shlex.quote(c) for c in cmd))
 
                         try:
-                            _run_ffmpeg(
-                                cmd, audio_duration, _progress, _log, pair.index, should_abort,
-                                slot=_slot, planned_renders=plan["renders"], is_paused=is_paused,
-                                ultra_turbo=ut_active, ut_lease=_ut_lease,
-                            )
-                        except RuntimeError as hw_err:
-                            # 1) NVDEC decode fallback -> keep GPU encode
-                            if config.use_gpu and "-hwaccel" in cmd:
-                                _log(f"[{pair.index}] NVDEC decode không tương thích ({hw_err}), tự động chuyển sang decode CPU...")
-                                cmd_cpu_dec = build_ffmpeg_cmd(
-                                    bg_video=bg_video,
-                                    bg_start=bg_start,
-                                    bg_segment_duration=bg_seg_dur,
-                                    slow_pct=slow_pct,
-                                    audio_path=pair.audio_path,
-                                    srt_path=temp_srt_path,
-                                    output_path=tmp_output_path,
-                                    config=config,
-                                    cpu=plan,
-                                    use_hwaccel_decode=False,
-                                    temp_dir=temp_dir,
-                                )
+                            try:
                                 _run_ffmpeg(
-                                    cmd_cpu_dec, audio_duration, _progress, _log, pair.index, should_abort,
+                                    cmd, audio_duration, _progress, _log, pair.index, should_abort,
                                     slot=_slot, planned_renders=plan["renders"], is_paused=is_paused,
                                     ultra_turbo=ut_active, ut_lease=_ut_lease,
                                 )
-                            # 2) GPU encoder init/runtime fallback (e.g. QSV/AMF/AV1 unsupported on driver) -> CPU libx264
-                            elif config.use_gpu:
-                                _log(f"[{pair.index}] GPU encoder '{config.codec}' không khả dụng ({hw_err}), tự động chuyển sang CPU libx264...")
-                                fallback_cfg = copy.copy(config)
-                                fallback_cfg.use_gpu = False
-                                fallback_cfg.codec = "libx264"
-                                cmd_cpu_enc = build_ffmpeg_cmd(
-                                    bg_video=bg_video,
-                                    bg_start=bg_start,
-                                    bg_segment_duration=bg_seg_dur,
-                                    slow_pct=slow_pct,
-                                    audio_path=pair.audio_path,
-                                    srt_path=temp_srt_path,
-                                    output_path=tmp_output_path,
-                                    config=fallback_cfg,
-                                    cpu=plan,
-                                    use_hwaccel_decode=False,
-                                    temp_dir=temp_dir,
-                                )
-                                _run_ffmpeg(
-                                    cmd_cpu_enc, audio_duration, _progress, _log, pair.index, should_abort,
-                                    slot=_slot, planned_renders=plan["renders"], is_paused=is_paused,
-                                    ultra_turbo=ut_active, ut_lease=_ut_lease,
-                                )
-                            else:
-                                raise
+                            except RuntimeError as hw_err:
+                                # 1) NVDEC decode fallback -> keep GPU encode
+                                if config.use_gpu and "-hwaccel" in cmd:
+                                    _log(f"[{pair.index}] NVDEC decode không tương thích ({hw_err}), tự động chuyển sang decode CPU...")
+                                    cmd_cpu_dec = build_ffmpeg_cmd(
+                                        bg_video=bg_video,
+                                        bg_start=bg_start,
+                                        bg_segment_duration=bg_seg_dur,
+                                        slow_pct=slow_pct,
+                                        audio_path=pair.audio_path,
+                                        srt_path=temp_srt_path,
+                                        output_path=tmp_output_path,
+                                        config=config,
+                                        cpu=plan,
+                                        use_hwaccel_decode=False,
+                                        temp_dir=temp_dir,
+                                    )
+                                    _run_ffmpeg(
+                                        cmd_cpu_dec, audio_duration, _progress, _log, pair.index, should_abort,
+                                        slot=_slot, planned_renders=plan["renders"], is_paused=is_paused,
+                                        ultra_turbo=ut_active, ut_lease=_ut_lease,
+                                    )
+                                # 2) GPU encoder init/runtime fallback (e.g. QSV/AMF/AV1 unsupported on driver) -> CPU libx264
+                                elif config.use_gpu:
+                                    _log(f"[{pair.index}] GPU encoder '{config.codec}' không khả dụng ({hw_err}), tự động chuyển sang CPU libx264...")
+                                    fallback_cfg = copy.copy(config)
+                                    fallback_cfg.use_gpu = False
+                                    fallback_cfg.codec = "libx264"
+                                    cmd_cpu_enc = build_ffmpeg_cmd(
+                                        bg_video=bg_video,
+                                        bg_start=bg_start,
+                                        bg_segment_duration=bg_seg_dur,
+                                        slow_pct=slow_pct,
+                                        audio_path=pair.audio_path,
+                                        srt_path=temp_srt_path,
+                                        output_path=tmp_output_path,
+                                        config=fallback_cfg,
+                                        cpu=plan,
+                                        use_hwaccel_decode=False,
+                                        temp_dir=temp_dir,
+                                    )
+                                    _run_ffmpeg(
+                                        cmd_cpu_enc, audio_duration, _progress, _log, pair.index, should_abort,
+                                        slot=_slot, planned_renders=plan["renders"], is_paused=is_paused,
+                                        ultra_turbo=ut_active, ut_lease=_ut_lease,
+                                    )
+                                else:
+                                    raise
+                        except RuntimeError as render_err:
+                            if not (should_abort and should_abort()):
+                                try:
+                                    from core.error_reporter import report_error
+                                    report_error(
+                                        "ffmpeg",
+                                        "E_FFMPEG_RENDER_FAIL",
+                                        str(render_err),
+                                        codec=config.codec,
+                                        meta={"resolution": config.resolution, "fps": str(config.fps)},
+                                    )
+                                except Exception:
+                                    pass
+                            raise
                     # Retry os.replace briefly on Windows transient locks (Defender/Explorer)
                     last_replace_err: Optional[OSError] = None
                     for attempt in range(6):
@@ -3538,6 +3562,20 @@ def render_pair(
                             time.sleep(0.05 * (attempt + 1))
                     if last_replace_err is not None:
                         raise last_replace_err
+
+                    # Fast post-check on exported video (duration mismatch / frozen low bitrate)
+                    try:
+                        from core.error_reporter import post_check_exported_video
+                        anomaly_warn = post_check_exported_video(
+                            output_path,
+                            audio_duration,
+                            codec=config.codec,
+                            resolution=config.resolution,
+                        )
+                        if anomaly_warn:
+                            _log(f"[{pair.index}] {anomaly_warn}")
+                    except Exception:
+                        pass
                 finally:
                     if os.path.exists(tmp_output_path):
                         try:

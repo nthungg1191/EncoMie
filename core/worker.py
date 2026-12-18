@@ -103,6 +103,8 @@ class RenderWorker(QThread):
         self._cond = threading.Condition(self._lock)
         self._abort = False
         self._paused = False
+        self._drain_reason: Optional[str] = None
+        self._drain_message: str = ""
 
         # Shared state guarded by self._lock
         self._active_jobs: dict[str, SingleRenderJob] = {}
@@ -134,6 +136,14 @@ class RenderWorker(QThread):
             self._cond.notify_all()
         for job in jobs_to_abort:
             job.abort()
+
+    def drain_for_maintenance(self, message: str = ""):
+        """Stop launching new videos from the queue while letting in-progress videos finish cleanly."""
+        with self._cond:
+            if not self._drain_reason:
+                self._drain_reason = "maintenance"
+                self._drain_message = str(message or "").strip()
+                self._cond.notify_all()
 
     def pause(self):
         should_emit = False
@@ -234,6 +244,8 @@ class RenderWorker(QThread):
                 with self._lock:
                     aborted_now = self._abort
                     paused_now = self._paused
+                    drain_reason = self._drain_reason
+                    drain_message = self._drain_message
                     active_count = len(self._active_jobs)
                     jobs_to_abort = list(self._active_jobs.values()) if aborted_now else []
 
@@ -241,6 +253,15 @@ class RenderWorker(QThread):
                     self._pending_pairs.clear()
                     for job in jobs_to_abort:
                         job.abort()
+                elif drain_reason is not None and stop_reason is None:
+                    stop_reason = drain_reason
+                    stop_message = drain_message
+                    skipped_cnt = len(self._pending_pairs)
+                    self._pending_pairs.clear()
+                    if skipped_cnt > 0:
+                        self.log_line.emit(
+                            f"⚠️ Bảo trì hệ thống (HARD): đang hoàn tất video chạy dở và tạm dừng {skipped_cnt} video còn lại trong hàng chờ."
+                        )
 
                 # 2. Launch new jobs when allowed and concurrency slots are available
                 if (
