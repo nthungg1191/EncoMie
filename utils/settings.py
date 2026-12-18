@@ -96,6 +96,7 @@ DEFAULTS = {
     "update_last_check_ts": 0,
     "update_skipped_version": "",
     "ultra_turbo": False,
+    "telemetry_enabled": True,
 }
 
 
