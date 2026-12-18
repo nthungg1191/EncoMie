@@ -221,7 +221,20 @@ class LicenseWindow(QDialog):
         elif info.status == LicenseStatus.EXPIRED:
             self.status_lbl.setText("License key này đã hết hạn sử dụng.")
         elif info.status == LicenseStatus.SERVER_ERROR:
-            self.status_lbl.setText("Không thể kết nối đến máy chủ xác thực. Vui lòng kiểm tra lại mạng.")
+            self.status_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            raw = info.raw_data if isinstance(getattr(info, "raw_data", None), dict) else {}
+            err_obj = raw.get("error") if isinstance(raw.get("error"), dict) else {}
+            if err_obj.get("code") == "MAINTENANCE":
+                m_msg = " ".join(
+                    str(err_obj.get("message") or "Hệ thống đang bảo trì. Vui lòng thử lại sau.").split()
+                )[:240]
+                details = err_obj.get("details") if isinstance(err_obj.get("details"), dict) else {}
+                eta = " ".join(str(details.get("eta") or "").split())[:64]
+                if eta:
+                    m_msg = f"{m_msg} (Dự kiến xong: {eta})"
+                self.status_lbl.setText(f"🛠️ {m_msg}")
+            else:
+                self.status_lbl.setText("Không thể kết nối đến máy chủ xác thực. Vui lòng kiểm tra lại mạng.")
         else:
             raw = info.raw_data if isinstance(getattr(info, "raw_data", None), dict) else {}
             err_obj = raw.get("error") if isinstance(raw.get("error"), dict) else {}
