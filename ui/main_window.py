@@ -31,7 +31,7 @@ from PyQt6.QtWidgets import (
     QFrame, QGridLayout, QAbstractItemView, QTabWidget,
     QScrollArea, QLayout, QStackedWidget, QButtonGroup
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QRunnable, QThread, QThreadPool, QObject, QTimer
+from PyQt6.QtCore import Qt, QEvent, pyqtSignal, QRunnable, QThread, QThreadPool, QObject, QTimer
 from PyQt6.QtGui import QColor, QImage, QKeySequence
 
 from core.version import APP_VERSION
@@ -382,6 +382,43 @@ class _BgProbeTask(QRunnable):
             pass
 
 
+class _SystemStatusSignals(QObject):
+    result = pyqtSignal(bool, object, str)  # (changed, dict | None, new_etag)
+
+
+class _SystemStatusTask(QRunnable):
+    """Off-thread conditional GET /api/system/status (ETag 304) for Edge maintenance banner."""
+
+    def __init__(
+        self,
+        manager: LicenseManager,
+        etag: str = "",
+        shutdown_event: threading.Event | None = None,
+    ):
+        super().__init__()
+        self.manager = manager
+        self._etag = etag
+        self._shutdown_event = shutdown_event
+        self.signals = _SystemStatusSignals()
+
+    def run(self):
+        if self._shutdown_event is not None and self._shutdown_event.is_set():
+            return
+        changed, maint, new_etag = False, None, self._etag
+        try:
+            changed, maint, new_etag = self.manager.fetch_system_status_etag(
+                etag=self._etag, timeout=4.0
+            )
+        except Exception:
+            changed, maint, new_etag = False, None, self._etag
+        if self._shutdown_event is not None and self._shutdown_event.is_set():
+            return
+        try:
+            self.signals.result.emit(changed, maint, new_etag)
+        except RuntimeError:
+            pass
+
+
 class _LicenseCheckSignals(QObject):
     result = pyqtSignal(object, int)  # (LicenseInfo, license_epoch)
 
@@ -539,6 +576,20 @@ class MainWindow(QMainWindow):
         self._license_timer.timeout.connect(self._kick_license_check)
         self._license_timer.start()
 
+        # Adaptive Edge Maintenance poller (ETag 304, 0 D1 reads):
+        # 60s when window is active/visible, 180s when minimized/inactive, plus immediate check on WindowActivate (>=15s debounce).
+        self._maint_etag: str = ""
+        self._maint_last_updated_at: int = -1
+        self._maint_last_mode: str = "off"
+        self._maint_last_check_ts: float = 0.0
+        self._maint_check_inflight: bool = False
+        self._hard_maintenance_active: bool = False
+        self._hard_maintenance_msg: str = ""
+        self._maint_timer = QTimer(self)
+        self._maint_timer.setInterval(60_000)
+        self._maint_timer.timeout.connect(self._check_system_status)
+        self._maint_timer.start()
+
         self._build_ui()
         install_spinbox_behavior(self)
         self._create_menu_bar()
@@ -550,6 +601,7 @@ class MainWindow(QMainWindow):
         # Defer everything that shells out so the window paints immediately.
         QTimer.singleShot(0, self._check_deps)
         QTimer.singleShot(500, self._check_license_on_startup)
+        QTimer.singleShot(1500, self._check_system_status)
         if self._updated_from:
             QTimer.singleShot(800, self._handle_post_update_success)
         elif self._update_failed:
@@ -565,6 +617,124 @@ class MainWindow(QMainWindow):
         task.signals.debugger.connect(self._on_security_violation_debugger)
         task.signals.suspicious_proc.connect(self._on_security_violation_proc)
         self._bg_pool.start(task)
+
+    def _check_system_status(self):
+        if getattr(self, "_closing", False) or getattr(self, "_maint_check_inflight", False):
+            return
+        self._maint_check_inflight = True
+        self._maint_last_check_ts = time.monotonic()
+        task = _SystemStatusTask(
+            self.license_manager,
+            etag=getattr(self, "_maint_etag", ""),
+            shutdown_event=self._shutdown_event,
+        )
+        task.signals.result.connect(self._on_system_maintenance_status)
+        self._bg_pool.start(task)
+
+    def _sync_render_btn_maintenance_lock(self):
+        btn = getattr(self, "btn_render", None)
+        if btn is None:
+            return
+        is_busy = bool(getattr(self, "_render_auth_pending", False)) or (
+            self._worker is not None and self._worker.isRunning()
+        )
+        if getattr(self, "_hard_maintenance_active", False):
+            btn.setEnabled(False)
+            btn.setToolTip("Hệ thống đang bảo trì (HARD) — tạm khóa xuất video mới")
+        else:
+            btn.setToolTip("Bắt đầu xuất video")
+            if not is_busy:
+                btn.setEnabled(True)
+
+    def _apply_maint_banner_style(self):
+        banner = getattr(self, "_maint_banner", None)
+        if banner is None:
+            return
+        mode = getattr(self, "_maint_last_mode", "off")
+        is_light = getattr(self, "_ui_theme", "dark") == "light"
+        if mode == "hard":
+            if is_light:
+                bg, border, fg, hover = "#fef2f2", "#ef4444", "#991b1b", "#7f1d1d"
+            else:
+                bg, border, fg, hover = "#3b1419", "#ef4444", "#fecaca", "#ffffff"
+        else:
+            if is_light:
+                bg, border, fg, hover = "#fffbeb", "#f59e0b", "#92400e", "#78350f"
+            else:
+                bg, border, fg, hover = "#33250b", "#f59e0b", "#fde68a", "#ffffff"
+        banner.setStyleSheet(
+            f"QFrame#maintBanner {{ background: {bg}; border-bottom: 1px solid {border}; }}"
+            f"QLabel {{ color: {fg}; font-size: 12px; font-weight: 600; background: transparent; }}"
+            f"QPushButton {{ color: {fg}; background: transparent; border: none; font-weight: 700; padding: 2px 6px; }}"
+            f"QPushButton:hover {{ color: {hover}; }}"
+        )
+
+    def _on_system_maintenance_status(self, changed: bool, maint, new_etag: str):
+        self._maint_check_inflight = False
+        if getattr(self, "_closing", False) or not changed:
+            return
+        if new_etag:
+            self._maint_etag = new_etag
+        banner = getattr(self, "_maint_banner", None)
+        lbl = getattr(self, "_maint_lbl", None)
+        if banner is None or lbl is None:
+            return
+        if not isinstance(maint, dict) or not maint.get("enabled"):
+            self._maint_last_mode = "off"
+            self._maint_last_updated_at = 0
+            self._hard_maintenance_active = False
+            self._hard_maintenance_msg = ""
+            banner.setVisible(False)
+            self._sync_render_btn_maintenance_lock()
+            return
+        mode = str(maint.get("mode") or "notice").lower()
+        updated_at = int(maint.get("updated_at") or 0) if isinstance(maint.get("updated_at"), (int, float)) else 0
+        msg = " ".join(str(maint.get("message") or "").split())[:240] or (
+            "Hệ thống EncoMie đang bảo trì định kỳ. Các máy đã kích hoạt Pro vẫn sử dụng bình thường."
+        )
+        eta = " ".join(str(maint.get("eta") or "").split())[:64]
+        prefix = "⚠️ Bảo trì hệ thống (HARD):" if mode == "hard" else (
+            "🛠️ Bảo trì kích hoạt (SOFT):" if mode == "soft" else "📢 Thông báo hệ thống:"
+        )
+        text = f"{prefix} {msg}"
+        if eta:
+            text += f"  •  Dự kiến xong: {eta}"
+        lbl.setText(text)
+        if mode == "hard":
+            self._hard_maintenance_active = True
+            self._hard_maintenance_msg = f"{msg} (Dự kiến xong: {eta})" if eta else msg
+            # Graceful drain: finish in-progress video cleanly, stop remaining queued videos
+            if self._worker is not None and self._worker.isRunning() and hasattr(self._worker, "drain_for_maintenance"):
+                self._worker.drain_for_maintenance(self._hard_maintenance_msg)
+        else:
+            self._hard_maintenance_active = False
+            self._hard_maintenance_msg = ""
+
+        # Re-show banner whenever server pushes a new revision/mode even if user dismissed an older one
+        should_show = updated_at != self._maint_last_updated_at or mode != self._maint_last_mode or mode == "hard"
+        self._maint_last_updated_at = updated_at
+        self._maint_last_mode = mode
+        self._apply_maint_banner_style()
+        if should_show:
+            banner.setVisible(True)
+        self._sync_render_btn_maintenance_lock()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        try:
+            etype = event.type()
+            if etype in (QEvent.Type.WindowStateChange, QEvent.Type.ActivationChange):
+                timer = getattr(self, "_maint_timer", None)
+                if timer is not None:
+                    is_bg = self.isMinimized() or not self.isActiveWindow()
+                    target_ms = 180_000 if is_bg else 60_000
+                    if timer.interval() != target_ms:
+                        timer.setInterval(target_ms)
+                if etype == QEvent.Type.ActivationChange and self.isActiveWindow() and not self.isMinimized():
+                    if (time.monotonic() - getattr(self, "_maint_last_check_ts", 0.0)) >= 15.0:
+                        self._check_system_status()
+        except Exception:
+            pass
 
     def _kick_license_check(self):
         if getattr(self, "_closing", False):
@@ -1343,8 +1513,11 @@ class MainWindow(QMainWindow):
             self.setStyleSheet(build_main_window_qss())
             menubar = self.menuBar()
             if menubar is not None:
-                menubar.setStyleSheet(build_menubar_qss())
+                menubar.setProperty("themePreserveQss", True)
             retheme_widget_tree(self, target, defer_hidden=self.isVisible())
+            if menubar is not None:
+                menubar.setStyleSheet(build_menubar_qss())
+            self._apply_maint_banner_style()
 
             # Refresh theme-dependent icons on transport buttons
             if hasattr(self, "btn_render"):
@@ -1408,6 +1581,25 @@ class MainWindow(QMainWindow):
         root_lay = QVBoxLayout(central)
         root_lay.setContentsMargins(0, 0, 0, 0)
         root_lay.setSpacing(0)
+
+        # Dismissible Edge Maintenance Banner (hidden unless server mode != 'off')
+        self._maint_banner = QFrame()
+        self._maint_banner.setObjectName("maintBanner")
+        self._maint_banner.setProperty("themePreserveQss", True)
+        self._maint_banner.setVisible(False)
+        mb_lay = QHBoxLayout(self._maint_banner)
+        mb_lay.setContentsMargins(12, 6, 8, 6)
+        mb_lay.setSpacing(8)
+        self._maint_lbl = QLabel("")
+        self._maint_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self._maint_lbl.setWordWrap(True)
+        mb_close = QPushButton("✕")
+        mb_close.setFixedSize(22, 22)
+        mb_close.setToolTip("Ẩn thông báo này")
+        mb_close.clicked.connect(lambda: self._maint_banner.setVisible(False))
+        mb_lay.addWidget(self._maint_lbl, 1)
+        mb_lay.addWidget(mb_close, 0)
+        root_lay.addWidget(self._maint_banner)
 
         # Instantiate style and layer controls first so panels can cross-reference them
         self.style_panel = SubtitleStyleEditor(self)
@@ -3535,6 +3727,13 @@ class MainWindow(QMainWindow):
         return True
 
     def _start_render(self):
+        if getattr(self, "_hard_maintenance_active", False):
+            QMessageBox.warning(
+                self,
+                "Hệ Thống Đang Bảo Trì",
+                f"Tạm khóa xuất video mới do hệ thống đang bảo trì (HARD).\n{getattr(self, '_hard_maintenance_msg', '')}",
+            )
+            return
         if getattr(self, "_render_auth_pending", False):
             return
         if self._worker is not None and self._worker.isRunning():
@@ -3719,7 +3918,7 @@ class MainWindow(QMainWindow):
         self._log(f"✗ [{index}] Lỗi: {error}")
 
     def _on_all_done(self, success: int, errors: int):
-        self.btn_render.setEnabled(True)
+        self._sync_render_btn_maintenance_lock()
         self.btn_pause.setEnabled(False)
         self._set_pause_button_paused(False)
         self.btn_stop.setEnabled(False)
@@ -3733,7 +3932,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Hoàn thành", msg)
 
     def _on_stopped(self):
-        self.btn_render.setEnabled(True)
+        self._sync_render_btn_maintenance_lock()
         self.btn_pause.setEnabled(False)
         self._set_pause_button_paused(False)
         self.btn_stop.setEnabled(False)
@@ -3741,7 +3940,7 @@ class MainWindow(QMainWindow):
         self._log("--- Render bị dừng bởi người dùng ---")
 
     def _on_render_license_expired(self, msg: str):
-        self.btn_render.setEnabled(True)
+        self._sync_render_btn_maintenance_lock()
         self.btn_pause.setEnabled(False)
         self._set_pause_button_paused(False)
         self.btn_stop.setEnabled(False)
@@ -3756,7 +3955,7 @@ class MainWindow(QMainWindow):
         self._show_license_window(mandatory=True)
 
     def _on_render_quota_exceeded(self, msg: str):
-        self.btn_render.setEnabled(True)
+        self._sync_render_btn_maintenance_lock()
         self.btn_pause.setEnabled(False)
         self._set_pause_button_paused(False)
         self.btn_stop.setEnabled(False)
@@ -4738,7 +4937,7 @@ class MainWindow(QMainWindow):
         self._closing = True
         if hasattr(self, "_shutdown_event"):
             self._shutdown_event.set()
-        for timer_attr in ("_save_timer", "_bg_probe_timer", "_license_timer", "_ow_timer"):
+        for timer_attr in ("_save_timer", "_bg_probe_timer", "_license_timer", "_maint_timer", "_ow_timer"):
             timer = getattr(self, timer_attr, None)
             if timer is not None:
                 timer.stop()
