@@ -54,6 +54,29 @@ def _parse_cli_flags(argv: list[str]) -> tuple[str, bool, list[str]]:
 def main():
     updated_from, update_failed, qt_argv = _parse_cli_flags(sys.argv)
 
+    # Install global crash/error telemetry hook (privacy-sanitized, non-blocking)
+    try:
+        from core.error_reporter import install_global_excepthook, report_error
+        install_global_excepthook()
+        if update_failed:
+            tail = ""
+            try:
+                base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+                upd_log = os.path.join(base, "EncoMie", "updates", "updater.log")
+                if os.path.isfile(upd_log):
+                    with open(upd_log, "r", encoding="utf-8", errors="replace") as fh:
+                        tail = "".join(fh.readlines()[-30:])
+            except OSError:
+                pass
+            report_error(
+                "updater",
+                "E_UPDATER_ROLLBACK",
+                "Auto-update rolled back to previous version",
+                trace=tail,
+            )
+    except Exception:
+        pass
+
     # Keep the Qt GUI process unconstrained so UI stays responsive on P-cores
     # while child ffmpeg.exe render processes are isolated to the background
     # CPU set (E-cores / high-index cores) by core.render_coord.apply_cpu_limit.

@@ -1,5 +1,31 @@
 # 📜 Nhật Ký Cập Nhật Phiên Bản (EncoMie Release Notes)
 
+## 🚀 Phiên bản 1.9.4 (Version 1.9.4 - Chống Đứng Hình Từ Giây Đầu, Tối Ưu Server D1 & Tự Động Báo Cáo Lỗi Client)
+*Ngày cập nhật: 17/12/2026*
+
+---
+
+### 🛡️ 1. Chống đứng hình từ giây đầu & chống lệch thời lượng video khi dùng file nền `.ts` remux
+- **Chuẩn hóa `PTS-STARTPTS` & `+genpts` cho video nền `[0:v]`:** Sửa biểu thức `setpts` từ `PTS/speed` sang `(PTS-STARTPTS)/speed` (và luôn reset `PTS-STARTPTS` cả khi tốc độ `100%`), thêm `-fflags +genpts` trước `-i bg_video`, giới hạn cứng thời lượng xuất theo âm thanh (`-shortest` + `-t`) và chừa lề an toàn `3s` cuối file nền cho chế độ *Chunked Parallel*.
+
+### 📡 2. Tự động báo cáo lỗi ẩn danh, Log render xoay vòng & Hậu kiểm file xuất
+- **Hậu kiểm nhanh sau khi xuất (`post_check_exported_video`):** Tự động kiểm tra bằng `ffprobe` ngay sau khi hoàn thành file xuất để cảnh báo tức thì nếu phát hiện lệch thời lượng video/audio `> 5s` hoặc bitrate video `720p+` thấp bất thường (`< 100 kbps` trên clip `≥ 30s` — dấu hiệu đứng hình).
+- **Gửi báo cáo lỗi ẩn danh không chặn luồng (`core/error_reporter.py`):** Tự động bắt lỗi crash Python chưa xử lý (`sys.excepthook` / `threading.excepthook`), lỗi render FFmpeg và rollback của Auto-Updater; ẩn hoàn toàn tên thư mục người dùng, email, license key và token trước khi gửi; gộp trùng theo `fingerprint` (10 phút/lần, tối đa 20 báo cáo/ngày) và hỗ trợ tắt qua `telemetry_enabled: false` hoặc `ENCOMIE_DISABLE_TELEMETRY=1`.
+- **Log render xoay vòng cục bộ:** Lưu lỗi/cảnh báo tại `%LOCALAPPDATA%\EncoMie\logs\render.log` (`2 MB × 3` bản sao lưu).
+
+### 🖥️ 3. Tối ưu Cloudflare Server, D1 & Giao diện Admin Dashboard mới
+- **Tối ưu D1 `audit_log`:** Bổ sung 2 index (`idx_audit_log_created_at`, `idx_audit_log_license_created`), dọn `18,321` dòng `VERIFY_SUCCESS` > 30 ngày (giảm `5.98 MB → 1.67 MB`) và tự động dọn định kỳ trong Cron `scheduled()`.
+- **Cơ chế Bảo trì 3 mức (Edge Maintenance Mode On/Off):** Điều khiển qua KV (`off | notice | soft | hard`, 0 lượt đọc D1), luôn bypass cho Admin/Health; App Desktop tự hiển thị **Banner bảo trì** kèm lời nhắn & ETA trên `MainWindow`, hiển thị rõ thông báo bảo trì khi kích hoạt key bị chặn `503` và tự giữ Pro qua Offline Grace Token `48h`.
+- **Giao diện Admin Dashboard 4 Tab (Broadcast Carbon):** Tích hợp tab **Báo cáo lỗi Client** (gom nhóm theo `fingerprint`, Trace Drawer), tab **An ninh & Hệ thống** (thanh tiến trình hạn mức D1/Worker/KV + công tắc Bảo trì), giữ nguyên Drawer chi tiết License, vá lỗ hổng XSS trong drawer và loại bỏ gọi đúp API.
+
+### 🔧 Bản vá 1.9.4a (18/12/2026)
+- **Sửa lỗi báo sai `'RenderConfig' object has no attribute 'video_only'` cuối quá trình render:** Bỏ điều kiện kiểm tra thuộc tính không tồn tại ngoài khối `try/except` tại bước hậu kiểm file xuất (`core/video_processor.py`).
+- **Đồng bộ trạng thái Bảo trì tức thì trên máy đang mở (Smart Polling + `ETag 304` + RAM Cache 15s):** Tự động cập nhật theo chu kỳ thích ứng (`60s` khi đang mở thao tác, `3 phút` khi ẩn, hỏi lại ngay khi quay lại cửa sổ app), tự hiện/ẩn banner khi trạng thái thay đổi; riêng chế độ **`HARD`** khóa nút **Xuất video** mới và cho phép video đang render dở hoàn tất sạch sẽ rồi mới dừng hàng chờ (`drain_for_maintenance`).
+- **Tối ưu giao diện Banner bảo trì & sửa lỗi kẹt màu thanh Menu khi đổi Sáng ↔ Tối:** Đồng bộ bảng màu Banner theo Light/Dark Theme, chặn Rich-Text injection (`PlainText`) và giữ nguyên QSS chuẩn của `QMenuBar` (`themePreserveQss`) khi chuyển từ Sáng sang Tối.
+- **Hoàn thiện Admin Dashboard:** Bổ sung CRUD đầy đủ cho phần **Ghi chú / User** của License (`PATCH /api/admin/keys/:id/note`), sửa khoảng cách header, đồng bộ giải mã `manifest_token` kênh `stable`/`beta`, dung lượng D1 thực tế và khắc phục lỗi co cắt form trong License Detail Drawer.
+
+---
+
 ## 🚀 Phiên bản 1.9.3 (Version 1.9.3 - Đồng Bộ 1:1 Phụ Đề Hộp Bo Góc, Mở Giới Hạn Kéo Layer & 7 Preset Phụ Đề Mẫu Mới)
 *Ngày cập nhật: 16/12/2026*
 
